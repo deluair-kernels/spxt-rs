@@ -428,21 +428,21 @@ impl SparseW {
     }
 
     fn refresh_flags(&mut self) {
-        let mut all_row_one = true;
-        let mut has_non_empty = false;
+        let mut all_row_one = self.n > 0;
         for i in 0..self.n {
             let s = self.row_ptr[i];
             let e = self.row_ptr[i + 1];
-            if s < e {
-                has_non_empty = true;
-                let rsum: f64 = self.vals[s..e].iter().sum();
-                if (rsum - 1.0).abs() > 1e-10 {
-                    all_row_one = false;
-                    break;
-                }
+            if s == e {
+                all_row_one = false;
+                break;
+            }
+            let rsum: f64 = self.vals[s..e].iter().sum();
+            if (rsum - 1.0).abs() > 1e-10 {
+                all_row_one = false;
+                break;
             }
         }
-        self.is_row_standardized = has_non_empty && all_row_one;
+        self.is_row_standardized = all_row_one;
         self.is_symmetric = self.check_symmetric();
     }
 

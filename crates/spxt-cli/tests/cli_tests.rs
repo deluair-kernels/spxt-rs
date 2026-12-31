@@ -133,5 +133,125 @@ fn cli_help_version_and_json_csv_workflows() {
         "{iv_str}"
     );
 
+    // Partial JSON IV specs in spivregress:
+    // (a) k_ext only (external IVs for W y, no k_endog) must succeed.
+    let n = 9usize;
+    let mut y_cs = Vec::with_capacity(n);
+    let mut x_cs = Vec::with_capacity(n);
+    let mut z_cs = Vec::with_capacity(n);
+    for i in 0..n {
+        let x1 = ((i as f64) * 0.4).sin();
+        let z1 = ((i as f64) * 0.7).cos();
+        x_cs.push(x1);
+        z_cs.push(z1);
+        y_cs.push(0.5 + 1.2 * x1 + 0.3 * z1 + 0.05 * (i as f64));
+    }
+    let fmt_vec = |v: &[f64]| -> String {
+        v.iter()
+            .map(|x| format!("{x:.8}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let ext_only_json = tmp.join("ext_only.json");
+    fs::write(
+        &ext_only_json,
+        format!(
+            "{{\"n_units\":{n},\"n_periods\":1,\"k_vars\":1,\"y_period_major\":[{}],\"x_period_major\":[{}],\"w1\":{{\"kind\":\"rook_grid\",\"grid_rows\":3,\"grid_cols\":3,\"normalization\":\"row\"}},\"k_ext\":1,\"ext_iv_period_major\":[{}]}}",
+            fmt_vec(&y_cs),
+            fmt_vec(&x_cs),
+            fmt_vec(&z_cs),
+        ),
+    )
+    .expect("write ext_only");
+    let out_ext_only = Command::new(bin)
+        .args([
+            "spivregress",
+            "--input",
+            ext_only_json.to_str().expect("p"),
+            "--model",
+            "sar",
+            "--effect",
+            "pooled",
+        ])
+        .output()
+        .expect("run ext_only");
+    assert!(
+        out_ext_only.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_ext_only.stderr)
+    );
+
+    // (b) k_endog only (missing k_ext) must fail order condition explicitly.
+    let endog_only_json = tmp.join("endog_only.json");
+    fs::write(
+        &endog_only_json,
+        format!(
+            "{{\"n_units\":{n},\"n_periods\":1,\"k_vars\":1,\"y_period_major\":[{}],\"x_period_major\":[{}],\"w1\":{{\"kind\":\"rook_grid\",\"grid_rows\":3,\"grid_cols\":3,\"normalization\":\"row\"}},\"k_endog\":1,\"endog_period_major\":[{}]}}",
+            fmt_vec(&y_cs),
+            fmt_vec(&x_cs),
+            fmt_vec(&z_cs),
+        ),
+    )
+    .expect("write endog_only");
+    let out_endog_only = Command::new(bin)
+        .args([
+            "spivregress",
+            "--input",
+            endog_only_json.to_str().expect("p"),
+            "--model",
+            "sar",
+            "--effect",
+            "pooled",
+        ])
+        .output()
+        .expect("run endog_only");
+    assert!(!out_endog_only.status.success());
+    let err_endog = String::from_utf8_lossy(&out_endog_only.stderr);
+    assert!(
+        err_endog.contains("order condition"),
+        "expected order condition error, got: {err_endog}"
+    );
+
+    // (c) Malformed JSON, jagged CSV, and non-numeric CSV must fail cleanly with non-zero status.
+    let bad_json = tmp.join("bad.json");
+    fs::write(&bad_json, r#"{"w": {"kind": "rook_grid", }"#).expect("write bad json");
+    let out_bad_json = Command::new(bin)
+        .args(["logdet", "--input", bad_json.to_str().expect("p")])
+        .output()
+        .expect("run bad json");
+    assert!(!out_bad_json.status.success());
+
+    let jagged_csv = tmp.join("jagged.csv");
+    fs::write(&jagged_csv, "id,time,y,x1\n0,1,1.0,2.0\n1,1,3.0\n").expect("write jagged");
+    let out_jagged = Command::new(bin)
+        .args([
+            "spxtregress",
+            "--csv",
+            jagged_csv.to_str().expect("p"),
+            "--w",
+            w_json.to_str().expect("w"),
+            "--x",
+            "x1",
+        ])
+        .output()
+        .expect("run jagged");
+    assert!(!out_jagged.status.success());
+
+    let nonnum_csv = tmp.join("nonnum.csv");
+    fs::write(&nonnum_csv, "id,time,y,x1\n0,1,abc,2.0\n1,1,3.0,4.0\n").expect("write nonnum");
+    let out_nonnum = Command::new(bin)
+        .args([
+            "spxtregress",
+            "--csv",
+            nonnum_csv.to_str().expect("p"),
+            "--w",
+            w_json.to_str().expect("w"),
+            "--x",
+            "x1",
+        ])
+        .output()
+        .expect("run nonnum");
+    assert!(!out_nonnum.status.success());
+
     let _ = fs::remove_dir_all(&tmp);
 }

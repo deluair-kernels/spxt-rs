@@ -583,12 +583,24 @@ pub fn compute_impacts(
         };
 
     let (r_sr, _) = eval_mode(&spec.params, false);
+    if !r_sr.is_finite() || r_sr <= bounds.rho_min || r_sr >= bounds.rho_max {
+        return Err(SpxtError::InvalidInput(format!(
+            "spatial parameter rho={r_sr:.4} lies outside stability bounds ({:.4}, {:.4})",
+            bounds.rho_min, bounds.rho_max
+        )));
+    }
     let sc_sr = get_scalars(r_sr)?;
     let pt_sr = compute_point_vec(&spec.params, false, sc_sr);
 
     let sc_lr = if is_dynamic {
+        let tau0 = spec.tau_index.map(|i| spec.params[i]).unwrap_or(0.0);
         let (r_lr, _) = eval_mode(&spec.params, true);
-        if r_lr <= bounds.rho_min || r_lr >= bounds.rho_max {
+        if !tau0.is_finite()
+            || tau0 >= 1.0
+            || !r_lr.is_finite()
+            || r_lr <= bounds.rho_min
+            || r_lr >= bounds.rho_max
+        {
             return Err(SpxtError::InvalidInput(format!(
                 "long-run spatial persistence (rho+eta)/(1-tau)={r_lr:.4} lies outside stability bounds ({:.4}, {:.4})",
                 bounds.rho_min, bounds.rho_max
@@ -603,9 +615,9 @@ pub fn compute_impacts(
     // Compute SEs via Monte Carlo (Krinsky-Robb) or Delta method.
     let (ses_sr, ses_lr, valid_mc_draws) = match config.se_method {
         ImpactSeMethod::Delta => {
-            let se_sr = compute_delta_ses(spec, &pt_sr, sc_sr, false, &get_scalars)?;
+            let se_sr = compute_delta_ses(spec, bounds, &pt_sr, sc_sr, false, &get_scalars)?;
             let se_lr = if let (Some(pt), Some(sc)) = (&pt_lr, sc_lr) {
-                Some(compute_delta_ses(spec, pt, sc, true, &get_scalars)?)
+                Some(compute_delta_ses(spec, bounds, pt, sc, true, &get_scalars)?)
             } else {
                 None
             };
@@ -782,6 +794,7 @@ pub fn compute_impacts(
 
 fn compute_delta_ses<F>(
     spec: &ImpactModelSpec,
+    bounds: crate::sparse_w::StabilityBounds,
     _pt: &[(f64, f64, f64)],
     sc0: (f64, f64, f64, f64),
     long_run: bool,
@@ -803,8 +816,9 @@ where
     };
     let scale = 1.0 / denom;
 
-    // Derivative of scalar traces wrt effective spatial persistence `r`: central difference `h = 1e-4`.
-    let h = 1e-4_f64;
+    // Derivative of scalar traces wrt effective spatial persistence `r`: central difference bounded inside stability domain.
+    let margin = (r0 - bounds.rho_min).min(bounds.rho_max - r0);
+    let h = 1e-4_f64.min((0.45 * margin).max(1e-8));
     let (da0_dr, da1_dr, db0_dr, db1_dr) =
         if spec.rho_index.is_some() || (long_run && spec.eta_index.is_some()) {
             let scp = get_scalars(r0 + h)?;

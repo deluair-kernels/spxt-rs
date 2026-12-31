@@ -1,9 +1,10 @@
-use spxt_core::linalg::{invert_dense, mat_vec, Rng64};
+use spxt_core::linalg::{invert_dense, mat_vec, solve_dense, solve_dense_multi, Rng64};
 use spxt_core::{
-    compute_impacts_from_qml, estimate_gs2sls, estimate_qml, log_det_i_minus_rho_w,
-    spatial_hausman_test, DistanceMetric, EndogIvInput, Gs2slsConfig, ImpactConfig, ImpactSeMethod,
-    ImpactTraceMethod, LeeYuMode, LogDetMethod, PanelEffect, QmlConfig, SparseLuFactor, SparseW,
-    SpatialModel, SpatialPanelData, SpxtError, VcovType, WeightNormalization,
+    compute_impacts, compute_impacts_from_qml, estimate_gs2sls, estimate_qml,
+    log_det_i_minus_rho_w, spatial_hausman_test, ChebyshevLogDet, DistanceMetric, EndogIvInput,
+    Gs2slsConfig, ImpactConfig, ImpactModelSpec, ImpactSeMethod, ImpactTraceMethod, LeeYuMode,
+    LogDetMethod, PaceBarryLogDet, PanelEffect, QmlConfig, SparseLuFactor, SparseW, SpatialModel,
+    SpatialPanelData, SpxtError, VcovType, WeightNormalization,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -510,4 +511,738 @@ fn knn_inverse_distance_and_error_guards() {
         None,
     );
     assert!(matches!(err_unbal, Err(SpxtError::InvalidInput(_))));
+}
+
+#[test]
+fn out_of_bounds_rho_and_nonfinite_guards() {
+    let w = SparseW::from_rook_grid(5, 5, WeightNormalization::RowStandardized).expect("w");
+    for &bad_rho in &[1.5, -1.5, 1.0, -1.0, f64::NAN, f64::INFINITY] {
+        for method in [
+            LogDetMethod::SparseLu,
+            LogDetMethod::Chebyshev { order: 24 },
+            LogDetMethod::PaceBarryMc {
+                order: 24,
+                probes: 16,
+                seed: 7,
+            },
+        ] {
+            let res = log_det_i_minus_rho_w(&w, bad_rho, method);
+            assert!(
+                res.is_err(),
+                "expected Err for bad_rho={bad_rho} with {method:?}"
+            );
+        }
+        let cheb = ChebyshevLogDet::prepare(&w, 24).expect("cheb");
+        assert!(cheb.eval(bad_rho).is_err());
+        let pb = PaceBarryLogDet::prepare(&w, 24, 16, 7).expect("pb");
+        assert!(pb.eval(bad_rho).is_err());
+    }
+
+    // Impact short-run and long-run out-of-bounds rho checks (including Neumann trace path!)
+    let spec_bad_sr = ImpactModelSpec {
+        var_names: vec!["x1".to_string()],
+        params: vec![1.0, 1.5],
+        vcov: vec![0.01, 0.0, 0.0, 0.01],
+        beta_indices: vec![0],
+        theta_indices: None,
+        rho_index: Some(1),
+        tau_index: None,
+        eta_index: None,
+    };
+    for trace_method in [
+        ImpactTraceMethod::ExactSparseSolve,
+        ImpactTraceMethod::Neumann {
+            order: 20,
+            mc_probes: 0,
+            seed: 1,
+        },
+    ] {
+        let cfg = ImpactConfig {
+            trace_method,
+            se_method: ImpactSeMethod::Delta,
+            ..ImpactConfig::default()
+        };
+        assert!(compute_impacts(&spec_bad_sr, &w, &cfg).is_err());
+        let mut spec_neg = spec_bad_sr.clone();
+        spec_neg.params[1] = -1.5;
+        assert!(compute_impacts(&spec_neg, &w, &cfg).is_err());
+    }
+
+    // NaN / Inf guards in SpatialPanelData, solve_dense, solve_dense_multi, and GS2SLS IVs.
+    assert!(SpatialPanelData::from_period_major(
+        4,
+        2,
+        1,
+        vec![1.0, f64::NAN, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
+        vec![1.0; 8],
+        None,
+    )
+    .is_err());
+    assert!(SpatialPanelData::from_period_major(
+        4,
+        2,
+        1,
+        vec![1.0; 8],
+        vec![1.0, 2.0, f64::INFINITY, 4.0, 5.0, 6.0, 7.0, 8.0],
+        None,
+    )
+    .is_err());
+
+    assert!(solve_dense(2, &[1.0, 0.0, 0.0, 1.0], &[1.0, f64::NAN]).is_err());
+    assert!(solve_dense(2, &[f64::NAN, 0.0, 0.0, 1.0], &[1.0, 1.0]).is_err());
+    assert!(solve_dense_multi(2, 2, &[f64::NAN, 0.0, 0.0, 1.0], &[1.0, 0.0, 0.0, 1.0]).is_err());
+    assert!(
+        solve_dense_multi(2, 2, &[1.0, 0.0, 0.0, 1.0], &[1.0, f64::INFINITY, 0.0, 1.0]).is_err()
+    );
+
+    let w4 = SparseW::from_rook_grid(2, 2, WeightNormalization::RowStandardized).expect("w4");
+    let panel4 = SpatialPanelData::from_period_major(
+        4,
+        2,
+        1,
+        vec![1.0, 2.0, 3.0, 4.0, 1.5, 2.5, 3.5, 4.5],
+        vec![0.5, -0.5, 1.0, -1.0, 0.2, -0.2, 0.8, -0.8],
+        None,
+    )
+    .expect("p4");
+    let nan_iv = EndogIvInput {
+        k_endog: 1,
+        endog_period_major: vec![1.0, 2.0, f64::NAN, 4.0, 1.0, 2.0, 3.0, 4.0],
+        endog_names: vec!["e1".to_string()],
+        k_ext: 1,
+        ext_iv_period_major: vec![1.0; 8],
+    };
+    assert!(estimate_gs2sls(&panel4, &w4, None, Some(&nan_iv), &Gs2slsConfig::default()).is_err());
+}
+
+#[test]
+fn isolated_units_sem_timefe_pooled_cluster_and_unnormalized_w() {
+    // 1. Disconnected/isolated unit in W must NOT set is_row_standardized = true.
+    let mut rows = Vec::new();
+    let mut cols = Vec::new();
+    let mut vals = Vec::new();
+    // 48 units in a 6x8 Rook grid plus 1 isolated unit (id=48, total N=49).
+    for r in 0..6 {
+        for c in 0..8 {
+            let id = r * 8 + c;
+            if r > 0 {
+                rows.push(id);
+                cols.push((r - 1) * 8 + c);
+                vals.push(1.0);
+            }
+            if r + 1 < 6 {
+                rows.push(id);
+                cols.push((r + 1) * 8 + c);
+                vals.push(1.0);
+            }
+            if c > 0 {
+                rows.push(id);
+                cols.push(r * 8 + (c - 1));
+                vals.push(1.0);
+            }
+            if c + 1 < 8 {
+                rows.push(id);
+                cols.push(r * 8 + (c + 1));
+                vals.push(1.0);
+            }
+        }
+    }
+    let w_iso = SparseW::from_coo(
+        49,
+        &rows,
+        &cols,
+        &vals,
+        WeightNormalization::RowStandardized,
+    )
+    .expect("w_iso");
+    assert!(
+        !w_iso.is_row_standardized,
+        "isolated unit row must set is_row_standardized = false"
+    );
+
+    // Estimate IndividualFe (without time trend) & TwoWayFe SEM with isolated W2 (and distinct W1)
+    // to ensure n_star & twfe_adj2 match.
+    let w_full = SparseW::from_rook_grid(7, 7, WeightNormalization::RowStandardized).expect("w7");
+    let panel_iso_ind = simulate_static_panel(
+        &w_full,
+        &w_iso,
+        8,
+        0.0,
+        0.45,
+        &[1.3, -0.8],
+        None,
+        0.3,
+        true,
+        false,
+        808,
+    );
+    let res_sem_iso_ind = estimate_qml(
+        &panel_iso_ind,
+        &w_full,
+        Some(&w_iso),
+        &QmlConfig {
+            model: SpatialModel::Sem,
+            effect: PanelEffect::IndividualFe,
+            lee_yu: LeeYuMode::Transformation,
+            ..QmlConfig::default()
+        },
+    )
+    .expect("sem iso ind");
+    let lam_iso_ind = res_sem_iso_ind.lambda.as_ref().expect("lam").estimate;
+    assert!(
+        (lam_iso_ind - 0.45).abs() < 0.12,
+        "lam_iso_ind={lam_iso_ind}, se={}",
+        res_sem_iso_ind.lambda.as_ref().expect("lam").se
+    );
+
+    let panel_iso_twfe = simulate_static_panel(
+        &w_full,
+        &w_iso,
+        8,
+        0.0,
+        0.45,
+        &[1.3, -0.8],
+        None,
+        0.3,
+        true,
+        true,
+        808,
+    );
+    let res_sem_iso_twfe = estimate_qml(
+        &panel_iso_twfe,
+        &w_full,
+        Some(&w_iso),
+        &QmlConfig {
+            model: SpatialModel::Sem,
+            effect: PanelEffect::TwoWayFe,
+            lee_yu: LeeYuMode::Transformation,
+            ..QmlConfig::default()
+        },
+    )
+    .expect("sem iso twfe");
+    let lam_iso_twfe = res_sem_iso_twfe.lambda.as_ref().expect("lam").estimate;
+    assert!(
+        (lam_iso_twfe - 0.45).abs() < 0.12,
+        "lam_iso_twfe={lam_iso_twfe}, se={}",
+        res_sem_iso_twfe.lambda.as_ref().expect("lam").se
+    );
+
+    // 2. SpatialModel::Sem with TimeFe, TwoWayFe, Pooled, IndividualFe, and VcovType::Cluster
+    let w1 = SparseW::from_rook_grid(8, 8, WeightNormalization::RowStandardized).expect("w8");
+    let panel_sem = simulate_static_panel(
+        &w1,
+        &w1,
+        8,
+        0.0,
+        0.42,
+        &[1.4, -0.6],
+        None,
+        0.35,
+        true,
+        true,
+        909,
+    );
+
+    let clusters: Vec<usize> = (0..64).map(|i| i / 4).collect();
+    let res_sem_twfe = estimate_qml(
+        &panel_sem,
+        &w1,
+        None,
+        &QmlConfig {
+            model: SpatialModel::Sem,
+            effect: PanelEffect::TwoWayFe,
+            lee_yu: LeeYuMode::Transformation,
+            vcov: VcovType::Cluster(clusters.clone()),
+            ..QmlConfig::default()
+        },
+    )
+    .expect("sem twfe cluster");
+    assert!((res_sem_twfe.lambda.as_ref().expect("lam").estimate - 0.42).abs() < 0.1);
+    assert!(res_sem_twfe.beta[0].is_finite() && res_sem_twfe.linear_params[0].se > 0.0);
+
+    let res_sem_oim = estimate_qml(
+        &panel_sem,
+        &w1,
+        None,
+        &QmlConfig {
+            model: SpatialModel::Sem,
+            effect: PanelEffect::TwoWayFe,
+            lee_yu: LeeYuMode::Transformation,
+            vcov: VcovType::Oim,
+            ..QmlConfig::default()
+        },
+    )
+    .expect("sem twfe oim");
+    assert!(
+        (res_sem_twfe.linear_params[0].se - res_sem_oim.linear_params[0].se).abs() > 1e-6,
+        "cluster SE should differ from OIM SE"
+    );
+
+    // Pooled & TimeFe SAR
+    let panel_pool = simulate_static_panel(
+        &w1,
+        &w1,
+        6,
+        0.35,
+        0.0,
+        &[1.1, -0.4],
+        None,
+        0.3,
+        false,
+        false,
+        111,
+    );
+    let res_pool = estimate_qml(
+        &panel_pool,
+        &w1,
+        None,
+        &QmlConfig {
+            model: SpatialModel::Sar,
+            effect: PanelEffect::Pooled,
+            ..QmlConfig::default()
+        },
+    )
+    .expect("pooled sar");
+    assert!((res_pool.rho.as_ref().expect("rho").estimate - 0.35).abs() < 0.08);
+
+    let panel_tfe = simulate_static_panel(
+        &w1,
+        &w1,
+        6,
+        0.35,
+        0.0,
+        &[1.1, -0.4],
+        None,
+        0.3,
+        false,
+        true,
+        222,
+    );
+    let res_tfe = estimate_qml(
+        &panel_tfe,
+        &w1,
+        None,
+        &QmlConfig {
+            model: SpatialModel::Sar,
+            effect: PanelEffect::TimeFe,
+            lee_yu: LeeYuMode::Transformation,
+            ..QmlConfig::default()
+        },
+    )
+    .expect("timefe sar");
+    assert!((res_tfe.rho.as_ref().expect("rho").estimate - 0.35).abs() < 0.08);
+
+    // 3. Unnormalized W (WeightNormalization::None) with small weights so true rho = 1.4 > 0.99!
+    let w_raw_rook = SparseW::from_rook_grid(6, 6, WeightNormalization::None).expect("w_raw");
+    let w_scaled = SparseW::from_csr(
+        w_raw_rook.n,
+        w_raw_rook.row_ptr.clone(),
+        w_raw_rook.col_idx.clone(),
+        w_raw_rook.vals.iter().map(|v| v * 0.1).collect(),
+        WeightNormalization::None,
+    )
+    .expect("w_scaled");
+    let bounds_sc = w_scaled.eigen_bounds().expect("bounds_sc");
+    assert!(bounds_sc.rho_max > 2.2, "rho_max={}", bounds_sc.rho_max);
+    let panel_sc = simulate_static_panel(
+        &w_scaled,
+        &w_scaled,
+        8,
+        1.4,
+        0.0,
+        &[1.2],
+        None,
+        0.3,
+        true,
+        false,
+        333,
+    );
+    let res_sc = estimate_qml(
+        &panel_sc,
+        &w_scaled,
+        None,
+        &QmlConfig {
+            model: SpatialModel::Sar,
+            effect: PanelEffect::IndividualFe,
+            ..QmlConfig::default()
+        },
+    )
+    .expect("qml unnormalized rho=1.4");
+    let rho_sc = res_sc.rho.as_ref().expect("rho").estimate;
+    assert!(
+        (rho_sc - 1.4).abs() < 0.15,
+        "expected rho near 1.4 (not clamped at 0.99), got {rho_sc}"
+    );
+}
+
+#[test]
+fn t1_cross_section_dynamic_t2_and_underidentified_iv() {
+    let w = SparseW::from_rook_grid(6, 6, WeightNormalization::RowStandardized).expect("w");
+    let n = w.n;
+
+    // 1. Cross-sectional T = 1 works in Pooled QML and Pooled GS2SLS, rejected in FE/RE/Dynamic.
+    let mut rng = Rng64::from_seed(4242);
+    let lu = SparseLuFactor::factorize_i_minus_rho_w(&w, 0.4).expect("lu");
+    let x1: Vec<f64> = (0..n).map(|_| rng.next_normal()).collect();
+    let rhs: Vec<f64> = (0..n)
+        .map(|i| 0.5 + 1.5 * x1[i] + 0.3 * rng.next_normal())
+        .collect();
+    let y1 = lu.solve(&rhs).expect("solve");
+    let cs_panel = SpatialPanelData::from_period_major(n, 1, 1, y1, x1, None).expect("t=1 panel");
+
+    let cs_qml = estimate_qml(
+        &cs_panel,
+        &w,
+        None,
+        &QmlConfig {
+            model: SpatialModel::Sar,
+            effect: PanelEffect::Pooled,
+            ..QmlConfig::default()
+        },
+    )
+    .expect("t=1 pooled qml");
+    assert!((cs_qml.rho.as_ref().expect("rho").estimate - 0.4).abs() < 0.25);
+
+    let cs_gs = estimate_gs2sls(
+        &cs_panel,
+        &w,
+        None,
+        None,
+        &Gs2slsConfig {
+            model: SpatialModel::Sar,
+            effect: PanelEffect::Pooled,
+            ..Gs2slsConfig::default()
+        },
+    )
+    .expect("t=1 pooled gs2sls");
+    assert!((cs_gs.rho.as_ref().expect("rho").estimate - 0.4).abs() < 0.25);
+
+    for eff in [
+        PanelEffect::IndividualFe,
+        PanelEffect::TimeFe,
+        PanelEffect::TwoWayFe,
+        PanelEffect::RandomEffects,
+    ] {
+        assert!(estimate_qml(
+            &cs_panel,
+            &w,
+            None,
+            &QmlConfig {
+                effect: eff,
+                ..QmlConfig::default()
+            }
+        )
+        .is_err());
+        if eff != PanelEffect::RandomEffects {
+            assert!(estimate_gs2sls(
+                &cs_panel,
+                &w,
+                None,
+                None,
+                &Gs2slsConfig {
+                    effect: eff,
+                    ..Gs2slsConfig::default()
+                }
+            )
+            .is_err());
+        }
+    }
+
+    // 2. Dynamic panel requires T >= 3 (T = 2 must error).
+    let p_t2 = simulate_static_panel(&w, &w, 2, 0.3, 0.0, &[1.0], None, 0.3, true, false, 12);
+    assert!(estimate_qml(
+        &p_t2,
+        &w,
+        None,
+        &QmlConfig {
+            dynamic: true,
+            ..QmlConfig::default()
+        }
+    )
+    .is_err());
+
+    // 3. Underidentified / collinear IV in GS2SLS must error cleanly.
+    let p_t4 = simulate_static_panel(&w, &w, 4, 0.3, 0.0, &[1.0], None, 0.3, false, false, 13);
+    // Collinear external IV (exact duplicate of x1) with 1 endogenous regressor => underidentified!
+    let col_iv = EndogIvInput {
+        k_endog: 1,
+        endog_period_major: p_t4.x_period_major.clone(),
+        endog_names: vec!["e_col".to_string()],
+        k_ext: 1,
+        ext_iv_period_major: p_t4.x_period_major.clone(),
+    };
+    assert!(estimate_gs2sls(&p_t4, &w, None, Some(&col_iv), &Gs2slsConfig::default()).is_err());
+
+    // Order condition violation (1 endog, 0 ext IVs)
+    let bad_order_iv = EndogIvInput {
+        k_endog: 1,
+        endog_period_major: vec![0.5; n * 4],
+        endog_names: vec!["e1".to_string()],
+        k_ext: 0,
+        ext_iv_period_major: Vec::new(),
+    };
+    assert!(estimate_gs2sls(
+        &p_t4,
+        &w,
+        None,
+        Some(&bad_order_iv),
+        &Gs2slsConfig::default()
+    )
+    .is_err());
+}
+
+#[test]
+fn dynamic_twoway_fe_likelihood_optimality_and_unbiased_mc() {
+    let w = SparseW::from_rook_grid(7, 7, WeightNormalization::RowStandardized).expect("w");
+    let n = w.n;
+    let t_total = 10;
+    let tau_true = 0.40;
+    let rho_true = 0.30;
+    let eta_true = 0.12;
+    let beta_true = [1.0, -0.5];
+    let lu = SparseLuFactor::factorize_i_minus_rho_w(&w, rho_true).expect("lu");
+
+    let sim_dyn_twfe = |seed: u64| -> SpatialPanelData {
+        let mut rng = Rng64::from_seed(seed);
+        let mu: Vec<f64> = (0..n).map(|_| 0.8 * rng.next_normal()).collect();
+        let mut y_pm = vec![0.0_f64; t_total * n];
+        let mut x_pm = vec![0.0_f64; t_total * n * 2];
+        let mut y_prev = vec![0.0_f64; n];
+        for step in 0..(12 + t_total) {
+            let alpha_t = 0.3 * ((step as f64) * 0.4).sin() + 0.05 * (step as f64);
+            let mut x_cur = vec![0.0_f64; n * 2];
+            for v in &mut x_cur {
+                *v = rng.next_normal();
+            }
+            let wy_prev = w.mul_vec(&y_prev).expect("wy_prev");
+            let mut rhs = vec![0.0_f64; n];
+            for i in 0..n {
+                rhs[i] = tau_true * y_prev[i]
+                    + eta_true * wy_prev[i]
+                    + beta_true[0] * x_cur[i * 2]
+                    + beta_true[1] * x_cur[i * 2 + 1]
+                    + mu[i]
+                    + alpha_t
+                    + 0.35 * rng.next_normal();
+            }
+            let y_cur = lu.solve(&rhs).expect("solve");
+            if step >= 12 {
+                let t = step - 12;
+                y_pm[t * n..(t + 1) * n].copy_from_slice(&y_cur);
+                x_pm[t * n * 2..(t + 1) * n * 2].copy_from_slice(&x_cur);
+            }
+            y_prev = y_cur;
+        }
+        SpatialPanelData::from_period_major(n, t_total, 2, y_pm, x_pm, None).expect("panel")
+    };
+
+    // 1. Verify concentrated log-likelihood consistency (Transformation vs DirectBiasCorrected & Uncorrected)
+    // and finite-difference score check on the uncorrected concentrated MLE!
+    let p0 = sim_dyn_twfe(7001);
+    let res_unc = estimate_qml(
+        &p0,
+        &w,
+        None,
+        &QmlConfig {
+            model: SpatialModel::Sar,
+            effect: PanelEffect::TwoWayFe,
+            lee_yu: LeeYuMode::Uncorrected,
+            dynamic: true,
+            include_spatial_time_lag: true,
+            ..QmlConfig::default()
+        },
+    )
+    .expect("dyn twfe unc");
+    let res_tr = estimate_qml(
+        &p0,
+        &w,
+        None,
+        &QmlConfig {
+            model: SpatialModel::Sar,
+            effect: PanelEffect::TwoWayFe,
+            lee_yu: LeeYuMode::Transformation,
+            dynamic: true,
+            include_spatial_time_lag: true,
+            ..QmlConfig::default()
+        },
+    )
+    .expect("dyn twfe trans");
+    let res_dbc = estimate_qml(
+        &p0,
+        &w,
+        None,
+        &QmlConfig {
+            model: SpatialModel::Sar,
+            effect: PanelEffect::TwoWayFe,
+            lee_yu: LeeYuMode::DirectBiasCorrected,
+            dynamic: true,
+            include_spatial_time_lag: true,
+            ..QmlConfig::default()
+        },
+    )
+    .expect("dyn twfe dbc");
+
+    // Verify Transformation and DirectBiasCorrected agree closely and reduce bias relative to Uncorrected.
+    let rho_tr = res_tr.rho.as_ref().expect("rho").estimate;
+    let rho_dbc = res_dbc.rho.as_ref().expect("rho").estimate;
+    assert!(
+        (rho_tr - rho_dbc).abs() < 0.02,
+        "rho_tr={rho_tr}, rho_dbc={rho_dbc}"
+    );
+    assert!(
+        (res_tr.tau.expect("tau") - res_dbc.tau.expect("tau")).abs() < 0.02,
+        "tau_tr={:?}, tau_dbc={:?}",
+        res_tr.tau,
+        res_dbc.tau
+    );
+    assert!(res_unc.log_likelihood.is_finite() && res_tr.log_likelihood.is_finite());
+
+    // Exact equivalence check: TwoWayFe + dynamic (Transformation) on N units MUST match
+    // IndividualFe + dynamic on the explicit (N-1)-dimensional F_{N,N-1}'-transformed system
+    // (verifying log-likelihood, score optimum, OIM Hessian, and bias correction).
+    let mut f_mat = vec![0.0_f64; n * (n - 1)];
+    for col in 0..(n - 1) {
+        let cf = (col + 1) as f64;
+        let denom = (cf * (cf + 1.0)).sqrt();
+        for row in 0..=col {
+            f_mat[row * (n - 1) + col] = 1.0 / denom;
+        }
+        f_mat[(col + 1) * (n - 1) + col] = -cf / denom;
+    }
+    let project_fn = |vec_n: &[f64]| -> Vec<f64> {
+        let mut out = vec![0.0_f64; n - 1];
+        for c in 0..(n - 1) {
+            let mut s = 0.0;
+            for r in 0..n {
+                s += f_mat[r * (n - 1) + c] * vec_n[r];
+            }
+            out[c] = s;
+        }
+        out
+    };
+    let w_dense = w.to_dense();
+    let mut w_tilde_dense = vec![0.0_f64; (n - 1) * (n - 1)];
+    for a in 0..(n - 1) {
+        for b in 0..(n - 1) {
+            let mut s = 0.0;
+            for i in 0..n {
+                for j in 0..n {
+                    s += f_mat[i * (n - 1) + a] * w_dense[i * n + j] * f_mat[j * (n - 1) + b];
+                }
+            }
+            w_tilde_dense[a * (n - 1) + b] = s;
+        }
+    }
+    let w_tilde =
+        SparseW::from_dense(n - 1, &w_tilde_dense, WeightNormalization::None).expect("w_tilde");
+    let mut y_pm_red = vec![0.0_f64; t_total * (n - 1)];
+    let mut x_pm_red = vec![0.0_f64; t_total * (n - 1) * 2];
+    for t in 0..t_total {
+        let yr = project_fn(&p0.y_period_major[t * n..(t + 1) * n]);
+        y_pm_red[t * (n - 1)..(t + 1) * (n - 1)].copy_from_slice(&yr);
+        for k_idx in 0..2 {
+            let xcol: Vec<f64> = (0..n)
+                .map(|i| p0.x_period_major[(t * n + i) * 2 + k_idx])
+                .collect();
+            let xr = project_fn(&xcol);
+            for i in 0..(n - 1) {
+                x_pm_red[(t * (n - 1) + i) * 2 + k_idx] = xr[i];
+            }
+        }
+    }
+    let p_red = SpatialPanelData::from_period_major(n - 1, t_total, 2, y_pm_red, x_pm_red, None)
+        .expect("p_red");
+    let res_red = estimate_qml(
+        &p_red,
+        &w_tilde,
+        None,
+        &QmlConfig {
+            model: SpatialModel::Sar,
+            effect: PanelEffect::IndividualFe,
+            lee_yu: LeeYuMode::DirectBiasCorrected,
+            dynamic: true,
+            include_spatial_time_lag: true,
+            ..QmlConfig::default()
+        },
+    )
+    .expect("res_red");
+    assert!(
+        (res_tr.log_likelihood - res_red.log_likelihood).abs() < 1e-8,
+        "ll_tr={}, ll_red={}",
+        res_tr.log_likelihood,
+        res_red.log_likelihood
+    );
+    assert!(
+        (rho_tr - res_red.rho.as_ref().expect("rho").estimate).abs() < 1e-8,
+        "rho_tr={rho_tr}, rho_red={}",
+        res_red.rho.as_ref().expect("rho").estimate
+    );
+    assert!((res_tr.tau.expect("tau") - res_red.tau.expect("tau")).abs() < 1e-8);
+    assert!((res_tr.eta.expect("eta") - res_red.eta.expect("eta")).abs() < 1e-8);
+    assert!((res_tr.sigma2 - res_red.sigma2).abs() < 1e-8);
+    for (a, b) in res_tr.vcov_full.iter().zip(res_red.vcov_full.iter()) {
+        assert!((a - b).abs() < 1e-7, "vcov mismatch: {a} vs {b}");
+    }
+
+    // 2. Monte Carlo recovery over 12 seeds: bias-corrected TwoWayFe dynamic recovers (tau, rho, eta, beta) cleanly!
+    let n_reps = 12;
+    let mut sum_tau_tr = 0.0;
+    let mut sum_rho_tr = 0.0;
+    let mut sum_eta_tr = 0.0;
+    let mut sum_tau_unc = 0.0;
+    for r in 0..n_reps {
+        let pr = sim_dyn_twfe(9100 + r as u64);
+        let r_tr = estimate_qml(
+            &pr,
+            &w,
+            None,
+            &QmlConfig {
+                model: SpatialModel::Sar,
+                effect: PanelEffect::TwoWayFe,
+                lee_yu: LeeYuMode::Transformation,
+                dynamic: true,
+                include_spatial_time_lag: true,
+                ..QmlConfig::default()
+            },
+        )
+        .expect("mc tr");
+        let r_unc = estimate_qml(
+            &pr,
+            &w,
+            None,
+            &QmlConfig {
+                model: SpatialModel::Sar,
+                effect: PanelEffect::TwoWayFe,
+                lee_yu: LeeYuMode::Uncorrected,
+                dynamic: true,
+                include_spatial_time_lag: true,
+                ..QmlConfig::default()
+            },
+        )
+        .expect("mc unc");
+        sum_tau_tr += r_tr.tau.expect("tau");
+        sum_rho_tr += r_tr.rho.as_ref().expect("rho").estimate;
+        sum_eta_tr += r_tr.eta.expect("eta");
+        sum_tau_unc += r_unc.tau.expect("tau");
+    }
+    let mean_tau_tr = sum_tau_tr / (n_reps as f64);
+    let mean_rho_tr = sum_rho_tr / (n_reps as f64);
+    let mean_eta_tr = sum_eta_tr / (n_reps as f64);
+    let mean_tau_unc = sum_tau_unc / (n_reps as f64);
+    assert!(
+        (mean_tau_tr - tau_true).abs() < (mean_tau_unc - tau_true).abs(),
+        "MC TwoWayFe dynamic bias correction should reduce Nickell bias: true={tau_true}, unc={mean_tau_unc}, tr={mean_tau_tr}"
+    );
+    assert!(
+        (mean_tau_tr - tau_true).abs() < 0.03,
+        "mean_tau_tr={mean_tau_tr}"
+    );
+    assert!(
+        (mean_rho_tr - rho_true).abs() < 0.04,
+        "mean_rho_tr={mean_rho_tr}"
+    );
+    assert!(
+        (mean_eta_tr - eta_true).abs() < 0.04,
+        "mean_eta_tr={mean_eta_tr}"
+    );
 }

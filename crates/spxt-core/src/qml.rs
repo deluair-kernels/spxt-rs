@@ -178,6 +178,11 @@ impl SpatialPanelData {
 
         let n_units = units.len();
         let n_periods = times.len();
+        if n_units < 2 || n_periods < 1 {
+            return Err(SpxtError::InvalidInput(
+                "panel requires at least N >= 2 units and T >= 1 periods".to_string(),
+            ));
+        }
         if n_units * n_periods != n_obs {
             return Err(SpxtError::InvalidInput(format!(
                 "panel must be balanced: N={n_units} * T={n_periods} != n_obs={n_obs}"
@@ -245,18 +250,30 @@ impl SpatialPanelData {
         x_period_major: Vec<f64>,
         var_names: Option<Vec<String>>,
     ) -> Result<Self> {
-        let n_obs = n_units * n_periods;
-        if n_units < 2 || n_periods < 2 {
+        if n_units < 2 || n_periods < 1 {
             return Err(SpxtError::InvalidInput(
-                "panel requires at least N >= 2 units and T >= 2 periods".to_string(),
+                "panel requires at least N >= 2 units and T >= 1 periods".to_string(),
             ));
         }
-        if y_period_major.len() != n_obs || x_period_major.len() != n_obs * k_vars {
+        let n_obs = n_units.checked_mul(n_periods).ok_or_else(|| {
+            SpxtError::InvalidInput("panel observation count overflow".to_string())
+        })?;
+        let x_len = n_obs
+            .checked_mul(k_vars)
+            .ok_or_else(|| SpxtError::InvalidInput("panel feature count overflow".to_string()))?;
+        if y_period_major.len() != n_obs || x_period_major.len() != x_len {
             return Err(SpxtError::DimensionMismatch {
                 expected: n_obs,
                 got: y_period_major.len(),
                 context: "from_period_major".to_string(),
             });
+        }
+        for &v in y_period_major.iter().chain(x_period_major.iter()) {
+            if !v.is_finite() {
+                return Err(SpxtError::InvalidInput(
+                    "non-finite value in panel y or x".to_string(),
+                ));
+            }
         }
         let names = match var_names {
             Some(v) => {
@@ -426,6 +443,23 @@ pub fn estimate_qml(
             "dynamic space-time panel requires T >= 3 periods".to_string(),
         ));
     }
+    if panel.n_periods < 2 && config.effect != PanelEffect::Pooled {
+        return Err(SpxtError::InvalidInput(
+            "FE and RE panel estimators require T >= 2 periods (use Pooled for cross-sectional T = 1)"
+                .to_string(),
+        ));
+    }
+    for &v in panel
+        .y_period_major
+        .iter()
+        .chain(panel.x_period_major.iter())
+    {
+        if !v.is_finite() {
+            return Err(SpxtError::InvalidInput(
+                "non-finite value in panel y or x".to_string(),
+            ));
+        }
+    }
     if let VcovType::Cluster(ref cl) = config.vcov {
         if cl.len() != n {
             return Err(SpxtError::DimensionMismatch {
@@ -467,18 +501,24 @@ pub fn estimate_qml(
     let n_obs_eff = design.t_star * design.n_star;
 
     // Two-Way FE Jacobian correction: ln |F_{N,N-1}' (I - rho W) F_{N,N-1}| = ln|I - rho W| - ln(1 - rho)
-    // when W is row-standardized (Lee & Yu 2010, JoE Theorem 3.1).
-    let twfe_adj1 = matches!(config.effect, PanelEffect::TimeFe | PanelEffect::TwoWayFe)
+    // when active W matrices are row-standardized (Lee & Yu 2010, JoE Theorem 3.1).
+    let twfe_spatial_trans = matches!(config.effect, PanelEffect::TimeFe | PanelEffect::TwoWayFe)
         && config.lee_yu == LeeYuMode::Transformation
-        && w1.is_row_standardized;
-    let twfe_adj2 = matches!(config.effect, PanelEffect::TimeFe | PanelEffect::TwoWayFe)
-        && config.lee_yu == LeeYuMode::Transformation
-        && w2_ref.is_row_standardized;
+        && match config.model {
+            SpatialModel::Sar | SpatialModel::Sdm => w1.is_row_standardized,
+            SpatialModel::Sem => w2_ref.is_row_standardized,
+            SpatialModel::Sac => w1.is_row_standardized && w2_ref.is_row_standardized,
+        };
+    let twfe_adj1 = twfe_spatial_trans
+        && matches!(
+            config.model,
+            SpatialModel::Sar | SpatialModel::Sdm | SpatialModel::Sac
+        );
+    let twfe_adj2 =
+        twfe_spatial_trans && matches!(config.model, SpatialModel::Sem | SpatialModel::Sac);
 
-    let rho_lo = (bounds1.rho_min + 1e-4).max(-0.99);
-    let rho_hi = (bounds1.rho_max - 1e-4).min(0.99);
-    let lam_lo = (bounds2.rho_min + 1e-4).max(-0.99);
-    let lam_hi = (bounds2.rho_max - 1e-4).min(0.99);
+    let (rho_lo, rho_hi) = safe_param_bounds(bounds1)?;
+    let (lam_lo, lam_hi) = safe_param_bounds(bounds2)?;
 
     let logdet_adj = |eval: &LogDetEvaluator, w: &SparseW, param: f64, adj: bool| -> Result<f64> {
         let ld = eval.eval(w, param)?;
@@ -489,15 +529,19 @@ pub fn estimate_qml(
         }
     };
 
-    let d_logdet_drho =
-        |eval: &LogDetEvaluator, w: &SparseW, param: f64, adj: bool| -> Result<f64> {
-            let h = 5e-4_f64;
-            let fp1 = logdet_adj(eval, w, param + h, adj)?;
-            let fm1 = logdet_adj(eval, w, param - h, adj)?;
-            let fp2 = logdet_adj(eval, w, param + 2.0 * h, adj)?;
-            let fm2 = logdet_adj(eval, w, param - 2.0 * h, adj)?;
-            Ok((8.0 * (fp1 - fm1) - (fp2 - fm2)) / (12.0 * h))
-        };
+    let d_logdet_drho = |eval: &LogDetEvaluator,
+                         w: &SparseW,
+                         bounds: StabilityBounds,
+                         param: f64,
+                         adj: bool|
+     -> Result<f64> {
+        let h = safe_central_step(param, bounds, 5e-4, 2.0);
+        let fp1 = logdet_adj(eval, w, param + h, adj)?;
+        let fm1 = logdet_adj(eval, w, param - h, adj)?;
+        let fp2 = logdet_adj(eval, w, param + 2.0 * h, adj)?;
+        let fm2 = logdet_adj(eval, w, param - 2.0 * h, adj)?;
+        Ok((8.0 * (fp1 - fm1) - (fp2 - fm2)) / (12.0 * h))
+    };
 
     let polish_score_root =
         |mut a: f64, mut b: f64, score_fn: &dyn Fn(f64) -> Result<f64>| -> Result<f64> {
@@ -576,7 +620,7 @@ pub fn estimate_qml(
                 let (mut r_opt, _) =
                     brent_min_with_scan(neg_ll, rho_lo, rho_hi, 17, config.tol.min(1e-11), 80)?;
                 let score_rho = |r: f64| -> Result<f64> {
-                    let d_ld = d_logdet_drho(&eval1, w1, r, twfe_adj1)?;
+                    let d_ld = d_logdet_drho(&eval1, w1, bounds1, r, twfe_adj1)?;
                     let sse = (e00 - 2.0 * r * e01 + r * r * e11).max(1e-30);
                     Ok((design.t_star as f64) * d_ld + (n_obs_eff as f64) * (e01 - r * e11) / sse)
                 };
@@ -707,7 +751,7 @@ pub fn estimate_qml(
                         (r_opt - 2e-3).max(rho_lo),
                         (r_opt + 2e-3).min(rho_hi),
                         &|r| {
-                            let d_ld = d_logdet_drho(&eval1, w1, r, twfe_adj1)?;
+                            let d_ld = d_logdet_drho(&eval1, w1, bounds1, r, twfe_adj1)?;
                             let sse = (e00 - 2.0 * r * e01 + r * r * e11).max(1e-30);
                             Ok((design.t_star as f64) * d_ld
                                 + (n_obs_eff as f64) * (e01 - r * e11) / sse)
@@ -721,7 +765,7 @@ pub fn estimate_qml(
                         .map(|i| design.w2y[i] - nr * design.w2w1y[i])
                         .collect();
                     let score_lam = |l: f64| -> Result<f64> {
-                        let d_ld = d_logdet_drho(&eval2, w2_ref, l, twfe_adj2)?;
+                        let d_ld = d_logdet_drho(&eval2, w2_ref, bounds2, l, twfe_adj2)?;
                         let yt: Vec<f64> = (0..n_rows).map(|i| y_s[i] - l * wy_s[i]).collect();
                         let zt: Vec<f64> = design
                             .z
@@ -780,8 +824,8 @@ pub fn estimate_qml(
 
     // Compute OIM Hessian / covariance matrix at the concentrated optimum.
     let (mut vcov_full, mut hessian_inv_opt) = compute_fe_vcov(
-        &design, w1, w2_ref, &eval1, &eval2, twfe_adj1, twfe_adj2, config, &delta_hat, rho_hat,
-        lam_hat, sigma2_hat, &resid_hat,
+        &design, w1, w2_ref, &eval1, &eval2, bounds1, bounds2, twfe_adj1, twfe_adj2, config,
+        &delta_hat, rho_hat, lam_hat, sigma2_hat, &resid_hat,
     )?;
 
     // Apply Direct Lee & Yu (2010) / Yu-de Jong-Lee (2008) analytical bias correction when requested
@@ -810,6 +854,10 @@ pub fn estimate_qml(
             w2_ref,
             &eval1,
             &eval2,
+            bounds1,
+            bounds2,
+            twfe_adj1,
+            twfe_adj2,
             config,
             &delta_hat,
             rho_hat,
@@ -863,8 +911,8 @@ pub fn estimate_qml(
             + (design.t_star as f64) * (ld1 + ld2);
 
         let (vc_new, hinv_new) = compute_fe_vcov(
-            &design, w1, w2_ref, &eval1, &eval2, twfe_adj1, twfe_adj2, config, &delta_hat, rho_hat,
-            lam_hat, sigma2_hat, &resid_hat,
+            &design, w1, w2_ref, &eval1, &eval2, bounds1, bounds2, twfe_adj1, twfe_adj2, config,
+            &delta_hat, rho_hat, lam_hat, sigma2_hat, &resid_hat,
         )?;
         vcov_full = vc_new;
         hessian_inv_opt = hinv_new;
@@ -942,10 +990,8 @@ fn estimate_qml_re(
         Vec::new()
     };
 
-    let rho_lo = (bounds1.rho_min + 1e-4).max(-0.99);
-    let rho_hi = (bounds1.rho_max - 1e-4).min(0.99);
-    let lam_lo = (bounds2.rho_min + 1e-4).max(-0.99);
-    let lam_hi = (bounds2.rho_max - 1e-4).min(0.99);
+    let (rho_lo, rho_hi) = safe_param_bounds(bounds1)?;
+    let (lam_lo, lam_hi) = safe_param_bounds(bounds2)?;
     let phi_lo = 1e-4_f64;
     let phi_hi = 1.0_f64;
     let nt = (n * t) as f64;
@@ -1120,8 +1166,8 @@ fn estimate_qml_re(
     };
 
     let (vcov_full, _) = compute_fe_vcov(
-        &design_re, w1, w2, eval1, eval2, false, false, config, &delta_hat, rho_hat, lam_hat,
-        sigma2_hat, &resid_hat,
+        &design_re, w1, w2, eval1, eval2, bounds1, bounds2, false, false, config, &delta_hat,
+        rho_hat, lam_hat, sigma2_hat, &resid_hat,
     )?;
 
     let sigma_mu2 = ((1.0 - phi_hat) / ((t as f64) * phi_hat)) * sigma2_hat;
@@ -1240,6 +1286,13 @@ fn build_fe_or_pooled_design(
     }
 
     // Apply fixed-effects transformation to (y_base, z_raw).
+    let twfe_spatial_trans = matches!(config.effect, PanelEffect::TimeFe | PanelEffect::TwoWayFe)
+        && config.lee_yu == LeeYuMode::Transformation
+        && match config.model {
+            SpatialModel::Sar | SpatialModel::Sdm => w1.is_row_standardized,
+            SpatialModel::Sem => w2.is_row_standardized,
+            SpatialModel::Sac => w1.is_row_standardized && w2.is_row_standardized,
+        };
     let (y_tr, z_tr, t_star, n_star) = match config.effect {
         PanelEffect::Pooled => (y_base.to_vec(), z_raw, t_eff, n),
         PanelEffect::IndividualFe => {
@@ -1263,14 +1316,11 @@ fn build_fe_or_pooled_design(
             let mut z_d = z_raw;
             demean_time(&mut y_d, n, t_eff);
             demean_time_cols(&mut z_d, n, t_eff, p_lin);
-            let n_s = if config.lee_yu == LeeYuMode::Transformation && w1.is_row_standardized {
-                n - 1
-            } else {
-                n
-            };
+            let n_s = if twfe_spatial_trans { n - 1 } else { n };
             (y_d, z_d, t_eff, n_s)
         }
         PanelEffect::TwoWayFe => {
+            let n_s = if twfe_spatial_trans { n - 1 } else { n };
             if config.lee_yu == LeeYuMode::Transformation && !config.dynamic {
                 let t_s = t_eff - 1;
                 let mut y_h = vec![0.0_f64; t_s * n];
@@ -1279,7 +1329,6 @@ fn build_fe_or_pooled_design(
                 helmert_transform_cols(&z_raw, n, t_eff, p_lin, &mut z_h);
                 demean_time(&mut y_h, n, t_s);
                 demean_time_cols(&mut z_h, n, t_s, p_lin);
-                let n_s = if w1.is_row_standardized { n - 1 } else { n };
                 (y_h, z_h, t_s, n_s)
             } else {
                 let mut y_d = y_base.to_vec();
@@ -1288,7 +1337,7 @@ fn build_fe_or_pooled_design(
                 demean_individual_cols(&mut z_d, n, t_eff, p_lin);
                 demean_time(&mut y_d, n, t_eff);
                 demean_time_cols(&mut z_d, n, t_eff, p_lin);
-                (y_d, z_d, t_eff, n)
+                (y_d, z_d, t_eff, n_s)
             }
         }
         PanelEffect::RandomEffects => unreachable!(),
@@ -1415,6 +1464,8 @@ fn compute_fe_vcov(
     w2: &SparseW,
     eval1: &LogDetEvaluator,
     eval2: &LogDetEvaluator,
+    bounds1: StabilityBounds,
+    bounds2: StabilityBounds,
     twfe_adj1: bool,
     twfe_adj2: bool,
     config: &QmlConfig,
@@ -1437,7 +1488,7 @@ fn compute_fe_vcov(
 
     // Second derivative of ln|I - rho W| with respect to rho: -tr(G^2).
     let tr_g1_sq = if has_rho {
-        let h = 1e-4_f64;
+        let h = safe_central_step(r_val, bounds1, 1e-4, 1.0);
         let f0 = eval1.eval(w1, r_val)?;
         let fp = eval1.eval(w1, r_val + h)?;
         let fm = eval1.eval(w1, r_val - h)?;
@@ -1450,7 +1501,7 @@ fn compute_fe_vcov(
         0.0
     };
     let tr_g2_sq = if has_lam {
-        let h = 1e-4_f64;
+        let h = safe_central_step(l_val, bounds2, 1e-4, 1.0);
         let f0 = eval2.eval(w2, l_val)?;
         let fp = eval2.eval(w2, l_val + h)?;
         let fm = eval2.eval(w2, l_val - h)?;
@@ -1465,7 +1516,7 @@ fn compute_fe_vcov(
 
     // Approximate tr(G_1) / tr(G_2) via central diff of logdet (used for unit-level scores & sigma2 cross term).
     let tr_g1 = if has_rho {
-        let h = 1e-5_f64;
+        let h = safe_central_step(r_val, bounds1, 1e-5, 1.0);
         let fp = eval1.eval(w1, r_val + h)?;
         let fm = eval1.eval(w1, r_val - h)?;
         let mut tr = -(fp - fm) / (2.0 * h);
@@ -1477,7 +1528,7 @@ fn compute_fe_vcov(
         0.0
     };
     let tr_g2 = if has_lam {
-        let h = 1e-5_f64;
+        let h = safe_central_step(l_val, bounds2, 1e-5, 1.0);
         let fp = eval2.eval(w2, l_val + h)?;
         let fm = eval2.eval(w2, l_val - h)?;
         let mut tr = -(fp - fm) / (2.0 * h);
@@ -1605,7 +1656,7 @@ fn compute_fe_vcov(
             let mut unit_scores = vec![0.0_f64; n * p_full];
             let g1_bar = (t_s as f64) * tr_g1 / (n as f64);
             let g2_bar = (t_s as f64) * tr_g2 / (n as f64);
-            let s2_const = 0.5 * (t_s as f64) * inv_s2;
+            let s2_const = 0.5 * (t_s as f64) * (design.n_star as f64) / (n as f64) * inv_s2;
 
             for t_idx in 0..t_s {
                 for u_idx in 0..n {
@@ -1699,6 +1750,10 @@ fn apply_lee_yu_direct_bias_correction(
     w2: &SparseW,
     eval1: &LogDetEvaluator,
     eval2: &LogDetEvaluator,
+    bounds1: StabilityBounds,
+    bounds2: StabilityBounds,
+    twfe_adj1: bool,
+    twfe_adj2: bool,
     config: &QmlConfig,
     delta: &[f64],
     rho: Option<f64>,
@@ -1714,15 +1769,20 @@ fn apply_lee_yu_direct_bias_correction(
     let t_eff = design.t_eff;
     let r_val = rho.unwrap_or(0.0);
     let l_val = lambda.unwrap_or(0.0);
+    let indiv_fe = matches!(
+        config.effect,
+        PanelEffect::IndividualFe | PanelEffect::TwoWayFe
+    );
+    let time_fe = matches!(config.effect, PanelEffect::TimeFe | PanelEffect::TwoWayFe);
 
     let tr_g1 = if has_rho {
-        let h = 1e-5_f64;
+        let h = safe_central_step(r_val, bounds1, 1e-5, 1.0);
         -(eval1.eval(w1, r_val + h)? - eval1.eval(w1, r_val - h)?) / (2.0 * h)
     } else {
         0.0
     };
     let tr_g2 = if has_lam {
-        let h = 1e-5_f64;
+        let h = safe_central_step(l_val, bounds2, 1e-5, 1.0);
         -(eval2.eval(w2, l_val + h)? - eval2.eval(w2, l_val - h)?) / (2.0 * h)
     } else {
         0.0
@@ -1730,10 +1790,9 @@ fn apply_lee_yu_direct_bias_correction(
 
     let mut bias_score = vec![0.0_f64; p_full];
 
-    if design.lag_y_present {
-        // Exact Yu, de Jong & Lee (2008) finite-T dynamic bias on (tau, eta, rho, sigma2).
-        // Compute S^{-1} and A = S^{-1} (tau I + eta W) traces using polynomial matrix recurrence
-        // for small/moderate N, or exact column-by-column sparse LU solves!
+    if design.lag_y_present && indiv_fe {
+        // Exact Yu, de Jong & Lee (2008) finite-T dynamic bias on (tau, eta, rho, sigma2),
+        // projected onto the J_N subspace when TwoWayFe is active.
         let tau_val = design.tau_col.map(|c| delta[c]).unwrap_or(0.0);
         let eta_val = design.eta_col.map(|c| delta[c]).unwrap_or(0.0);
 
@@ -1824,6 +1883,47 @@ fn apply_lee_yu_direct_bias_correction(
             tr_w_a_psi_sinv += c;
         }
 
+        // For TwoWayFe, project traces onto J_N = I_N - (1/N) 1 1' using tr(J_N M) = tr(M) - (1/N) 1' M 1.
+        let mut tr_g1_eff = tr_g1;
+        let mut tr_g1_ones = 0.0_f64;
+        if time_fe {
+            let inv_n = 1.0 / (n as f64);
+            let inv_t = 1.0 / (t_eff as f64);
+            let ones = vec![1.0_f64; n];
+            let mut cur = lu1.solve(&ones)?;
+            let w_sinv_ones = w1.mul_vec(&cur)?;
+            tr_g1_ones = w_sinv_ones.iter().sum::<f64>() * inv_n;
+            tr_g1_eff -= tr_g1_ones;
+
+            let mut acc = vec![0.0_f64; n];
+            for k in 0..t_eff.saturating_sub(1) {
+                let w_k = ((t_eff - 1 - k) as f64) * inv_t;
+                for i in 0..n {
+                    acc[i] += w_k * cur[i];
+                }
+                if k + 1 < t_eff.saturating_sub(1) {
+                    let wcur = w1.mul_vec(&cur)?;
+                    let mut rhs = vec![0.0_f64; n];
+                    for i in 0..n {
+                        rhs[i] = tau_val * cur[i] + eta_val * wcur[i];
+                    }
+                    cur = lu1.solve(&rhs)?;
+                }
+            }
+            tr_psi_sinv -= acc.iter().sum::<f64>() * inv_n;
+            let w_acc = w1.mul_vec(&acc)?;
+            tr_w_psi_sinv -= w_acc.iter().sum::<f64>() * inv_n;
+            if has_rho {
+                let mut rhs = vec![0.0_f64; n];
+                for i in 0..n {
+                    rhs[i] = tau_val * acc[i] + eta_val * w_acc[i];
+                }
+                let a_acc = lu1.solve(&rhs)?;
+                let wa_acc = w1.mul_vec(&a_acc)?;
+                tr_w_a_psi_sinv -= wa_acc.iter().sum::<f64>() * inv_n;
+            }
+        }
+
         if let Some(tc) = design.tau_col {
             bias_score[tc] = -tr_psi_sinv;
         }
@@ -1831,31 +1931,57 @@ fn apply_lee_yu_direct_bias_correction(
             bias_score[ec] = -tr_w_psi_sinv;
         }
         if has_rho {
-            bias_score[p_lin] = -tr_g1 - tr_w_a_psi_sinv;
+            bias_score[p_lin] -= tr_g1_eff + tr_w_a_psi_sinv;
+            if time_fe && !twfe_adj1 {
+                bias_score[p_lin] -= (t_eff as f64) * tr_g1_ones;
+            }
         }
-        bias_score[p_full - 1] = -(n as f64) / (2.0 * sigma2);
+        if has_lam {
+            let li = p_lin + usize::from(has_rho);
+            let tr_g2_eff = if time_fe && w2.is_row_standardized {
+                tr_g2 - 1.0 / (1.0 - l_val)
+            } else {
+                tr_g2
+            };
+            bias_score[li] -= tr_g2_eff;
+            if time_fe && !twfe_adj2 && w2.is_row_standardized {
+                bias_score[li] -= (t_eff as f64) / (1.0 - l_val);
+            }
+        }
+        let n_indiv_dof = if time_fe { n - 1 } else { n };
+        bias_score[p_full - 1] -= (n_indiv_dof as f64) / (2.0 * sigma2);
+        if time_fe && design.n_star == n {
+            bias_score[p_full - 1] -= (t_eff as f64) / (2.0 * sigma2);
+        }
     } else {
-        // Static Lee & Yu (2010) direct score bias for uncorrected demeaned FE.
-        let indiv_fe = matches!(
-            config.effect,
-            PanelEffect::IndividualFe | PanelEffect::TwoWayFe
-        );
-        let time_fe = matches!(config.effect, PanelEffect::TimeFe | PanelEffect::TwoWayFe);
+        // Static Lee & Yu (2010) direct score bias for uncorrected demeaned FE
+        // (and TimeFe dynamic under DirectBiasCorrected, which has no individual FE).
         if indiv_fe {
             if has_rho {
-                bias_score[p_lin] -= tr_g1;
+                let tr_g1_eff = if time_fe && w1.is_row_standardized {
+                    tr_g1 - 1.0 / (1.0 - r_val)
+                } else {
+                    tr_g1
+                };
+                bias_score[p_lin] -= tr_g1_eff;
             }
             if has_lam {
                 let li = p_lin + usize::from(has_rho);
-                bias_score[li] -= tr_g2;
+                let tr_g2_eff = if time_fe && w2.is_row_standardized {
+                    tr_g2 - 1.0 / (1.0 - l_val)
+                } else {
+                    tr_g2
+                };
+                bias_score[li] -= tr_g2_eff;
             }
-            bias_score[p_full - 1] -= (n as f64) / (2.0 * sigma2);
+            let n_indiv_dof = if time_fe { n - 1 } else { n };
+            bias_score[p_full - 1] -= (n_indiv_dof as f64) / (2.0 * sigma2);
         }
-        if time_fe {
-            if has_rho && w1.is_row_standardized {
+        if time_fe && design.n_star == n {
+            if has_rho && w1.is_row_standardized && !twfe_adj1 {
                 bias_score[p_lin] -= (t_eff as f64) / (1.0 - r_val);
             }
-            if has_lam && w2.is_row_standardized {
+            if has_lam && w2.is_row_standardized && !twfe_adj2 {
                 let li = p_lin + usize::from(has_rho);
                 bias_score[li] -= (t_eff as f64) / (1.0 - l_val);
             }
@@ -2203,4 +2329,29 @@ fn apply_w_periods_row_major(w: &SparseW, x_pm: &[f64], t: usize, k: usize) -> R
         out[s * stride..(s + 1) * stride].copy_from_slice(&blk);
     }
     Ok(out)
+}
+
+fn safe_param_bounds(bounds: StabilityBounds) -> Result<(f64, f64)> {
+    let span = bounds.rho_max - bounds.rho_min;
+    if !(span.is_finite() && span > 0.0) {
+        return Err(SpxtError::InvalidInput(
+            "invalid spatial stability bounds".to_string(),
+        ));
+    }
+    let margin = 1e-4_f64.min(0.05 * span);
+    let lo = bounds.rho_min + margin;
+    let hi = bounds.rho_max - margin;
+    if lo >= hi {
+        return Err(SpxtError::InvalidInput(format!(
+            "degenerate stability bounds ({:.6}, {:.6})",
+            bounds.rho_min, bounds.rho_max
+        )));
+    }
+    Ok((lo, hi))
+}
+
+fn safe_central_step(param: f64, bounds: StabilityBounds, desired: f64, order_mult: f64) -> f64 {
+    let margin = (param - bounds.rho_min).min(bounds.rho_max - param);
+    let max_h = (0.45 * margin / order_mult).max(1e-8);
+    desired.min(max_h)
 }

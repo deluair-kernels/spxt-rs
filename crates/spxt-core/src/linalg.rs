@@ -23,6 +23,11 @@ pub fn solve_dense(n: usize, a_in: &[f64], b_in: &[f64]) -> Result<Vec<f64>> {
     }
     let mut a = a_in.to_vec();
     let mut b = b_in.to_vec();
+    for &v in &b {
+        if !v.is_finite() {
+            return Err(SpxtError::InvalidInput("non-finite rhs entry".to_string()));
+        }
+    }
     let mut max_norm = 0.0_f64;
     for &v in &a {
         if !v.is_finite() {
@@ -44,7 +49,7 @@ pub fn solve_dense(n: usize, a_in: &[f64], b_in: &[f64]) -> Result<Vec<f64>> {
                 piv_row = i;
             }
         }
-        if piv_val <= tol {
+        if !piv_val.is_finite() || piv_val <= tol {
             return Err(SpxtError::SingularMatrix(format!(
                 "zero pivot at column {k} (|piv|={piv_val:.3e})"
             )));
@@ -101,8 +106,18 @@ pub fn solve_dense_multi(n: usize, m: usize, a_in: &[f64], b_in: &[f64]) -> Resu
     }
     let mut a = a_in.to_vec();
     let mut b = b_in.to_vec();
+    for &v in &b {
+        if !v.is_finite() {
+            return Err(SpxtError::InvalidInput("non-finite rhs entry".to_string()));
+        }
+    }
     let mut max_norm = 0.0_f64;
     for &v in &a {
+        if !v.is_finite() {
+            return Err(SpxtError::InvalidInput(
+                "non-finite matrix entry".to_string(),
+            ));
+        }
         max_norm = max_norm.max(v.abs());
     }
     let tol = 1e-13 * max_norm.max(1.0);
@@ -117,7 +132,7 @@ pub fn solve_dense_multi(n: usize, m: usize, a_in: &[f64], b_in: &[f64]) -> Resu
                 piv_row = i;
             }
         }
-        if piv_val <= tol {
+        if !piv_val.is_finite() || piv_val <= tol {
             return Err(SpxtError::SingularMatrix(format!(
                 "zero pivot at column {k} (|piv|={piv_val:.3e})"
             )));

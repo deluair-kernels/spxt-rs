@@ -134,6 +134,17 @@ pub fn estimate_gs2sls(
             context: "W2 vs panel N".to_string(),
         });
     }
+    for &v in panel
+        .y_period_major
+        .iter()
+        .chain(panel.x_period_major.iter())
+    {
+        if !v.is_finite() {
+            return Err(SpxtError::InvalidInput(
+                "non-finite value in panel y or x".to_string(),
+            ));
+        }
+    }
     let empty_iv = EndogIvInput::default();
     let iv_ref = iv.unwrap_or(&empty_iv);
     if iv_ref.endog_period_major.len() != n_obs * iv_ref.k_endog {
@@ -149,6 +160,20 @@ pub fn estimate_gs2sls(
             got: iv_ref.ext_iv_period_major.len(),
             context: "ext_iv_period_major".to_string(),
         });
+    }
+    for &v in &iv_ref.endog_period_major {
+        if !v.is_finite() {
+            return Err(SpxtError::InvalidInput(
+                "non-finite value in endog_period_major".to_string(),
+            ));
+        }
+    }
+    for &v in &iv_ref.ext_iv_period_major {
+        if !v.is_finite() {
+            return Err(SpxtError::InvalidInput(
+                "non-finite value in ext_iv_period_major".to_string(),
+            ));
+        }
     }
     if iv_ref.k_endog > 0 && iv_ref.k_ext < iv_ref.k_endog {
         return Err(SpxtError::InvalidInput(format!(
@@ -339,8 +364,15 @@ pub fn estimate_gs2sls(
     }
 
     // Step 2: Kelejian & Prucha (2010) GMM for lambda on u_hat = lambda * W2 * u_hat + eps.
-    let lam_lo = (bounds2.rho_min + 1e-4).max(-0.98);
-    let lam_hi = (bounds2.rho_max - 1e-4).min(0.98);
+    let lam_span = bounds2.rho_max - bounds2.rho_min;
+    if !(lam_span.is_finite() && lam_span > 0.0) {
+        return Err(SpxtError::InvalidInput(
+            "invalid spatial stability bounds for W2".to_string(),
+        ));
+    }
+    let lam_margin = 1e-4_f64.min(0.05 * lam_span);
+    let lam_lo = bounds2.rho_min + lam_margin;
+    let lam_hi = bounds2.rho_max - lam_margin;
     let (lam_hat, lam_se) = estimate_kp_gmm_lambda(
         w2_ref,
         n,
@@ -808,6 +840,11 @@ fn transform_fe_gs2sls(
             Ok((y_h, z_h, h_h, t_s, n))
         }
         PanelEffect::TimeFe => {
+            if t < 2 {
+                return Err(SpxtError::InvalidInput(
+                    "TimeFe GS2SLS requires T >= 2 periods".to_string(),
+                ));
+            }
             let mut y_d = y.to_vec();
             let mut z_d = z.to_vec();
             let mut h_d = h.to_vec();

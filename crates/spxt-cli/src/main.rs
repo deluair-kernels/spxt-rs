@@ -712,30 +712,62 @@ fn run_gs2sls_json(
         .and_then(JsonValue::as_bool)
         .unwrap_or(false);
 
-    let iv = if let (Some(k_e), Some(k_z)) = (
-        payload.get("k_endog").and_then(JsonValue::as_usize),
-        payload.get("k_ext").and_then(JsonValue::as_usize),
-    ) {
-        let endog_pm = json_f64_vec(
-            payload
-                .get("endog_period_major")
-                .ok_or_else(|| SpxtError::InvalidInput("missing endog_period_major".to_string()))?,
-            "endog_period_major",
-        )?;
-        let ext_pm = json_f64_vec(
-            payload.get("ext_iv_period_major").ok_or_else(|| {
-                SpxtError::InvalidInput("missing ext_iv_period_major".to_string())
-            })?,
-            "ext_iv_period_major",
-        )?;
+    let k_e_opt = payload.get("k_endog").and_then(JsonValue::as_usize);
+    let k_z_opt = payload.get("k_ext").and_then(JsonValue::as_usize);
+    let has_endog_arr = payload.get("endog_period_major").is_some();
+    let has_ext_arr = payload.get("ext_iv_period_major").is_some();
+    if payload.get("k_endog").is_some() && k_e_opt.is_none() {
+        return Err(SpxtError::InvalidInput(
+            "k_endog must be a non-negative integer".to_string(),
+        ));
+    }
+    if payload.get("k_ext").is_some() && k_z_opt.is_none() {
+        return Err(SpxtError::InvalidInput(
+            "k_ext must be a non-negative integer".to_string(),
+        ));
+    }
+    let iv = if k_e_opt.is_some() || k_z_opt.is_some() || has_endog_arr || has_ext_arr {
+        let k_e = k_e_opt.unwrap_or(0);
+        let k_z = k_z_opt.unwrap_or(0);
+        let endog_pm = if k_e > 0 || has_endog_arr {
+            json_f64_vec(
+                payload.get("endog_period_major").ok_or_else(|| {
+                    SpxtError::InvalidInput("missing endog_period_major".to_string())
+                })?,
+                "endog_period_major",
+            )?
+        } else {
+            Vec::new()
+        };
+        let ext_pm = if k_z > 0 || has_ext_arr {
+            json_f64_vec(
+                payload.get("ext_iv_period_major").ok_or_else(|| {
+                    SpxtError::InvalidInput("missing ext_iv_period_major".to_string())
+                })?,
+                "ext_iv_period_major",
+            )?
+        } else {
+            Vec::new()
+        };
         let endog_names = match payload.get("endog_names") {
-            Some(arr) => arr
-                .as_array()
-                .ok_or_else(|| SpxtError::InvalidInput("endog_names must be array".to_string()))?
-                .iter()
-                .filter_map(JsonValue::as_str)
-                .map(ToString::to_string)
-                .collect(),
+            Some(arr) => {
+                let items = arr.as_array().ok_or_else(|| {
+                    SpxtError::InvalidInput("endog_names must be array".to_string())
+                })?;
+                let mut names = Vec::with_capacity(items.len());
+                for item in items {
+                    names.push(
+                        item.as_str()
+                            .ok_or_else(|| {
+                                SpxtError::InvalidInput(
+                                    "endog_names entry must be string".to_string(),
+                                )
+                            })?
+                            .to_string(),
+                    );
+                }
+                names
+            }
             None => (0..k_e).map(|j| format!("endog{}", j + 1)).collect(),
         };
         Some(EndogIvInput {

@@ -45,6 +45,13 @@ pub fn log_det_i_minus_rho_w(w: &SparseW, rho: f64, method: LogDetMethod) -> Res
     if rho == 0.0 {
         return Ok(0.0);
     }
+    let bounds = w.eigen_bounds()?;
+    if rho <= bounds.rho_min || rho >= bounds.rho_max {
+        return Err(SpxtError::InvalidInput(format!(
+            "rho={rho} lies outside stability bounds ({:.6}, {:.6})",
+            bounds.rho_min, bounds.rho_max
+        )));
+    }
     match method {
         LogDetMethod::SparseLu => {
             let lu = SparseLuFactor::factorize_i_minus_rho_w(w, rho)?;
@@ -625,6 +632,12 @@ impl ChebyshevLogDet {
         if !rho.is_finite() {
             return Err(SpxtError::InvalidInput("rho must be finite".to_string()));
         }
+        if rho <= self.bounds.rho_min || rho >= self.bounds.rho_max {
+            return Err(SpxtError::InvalidInput(format!(
+                "rho={rho} lies outside stability bounds ({:.6}, {:.6})",
+                self.bounds.rho_min, self.bounds.rho_max
+            )));
+        }
         if rho == 0.0 {
             return Ok(0.0);
         }
@@ -676,6 +689,8 @@ pub struct PaceBarryLogDet {
     pub n: usize,
     /// Power-series truncation order `M`.
     pub order: usize,
+    /// Stability bounds `(rho_min, rho_max)` of `W`.
+    pub bounds: StabilityBounds,
     /// Estimated/exact traces `tr(W^k)` for `k = 1..=order`.
     pub traces: Vec<f64>,
 }
@@ -689,6 +704,7 @@ impl PaceBarryLogDet {
                 "PaceBarry order must be >= 2 and probes >= 1".to_string(),
             ));
         }
+        let bounds = w.eigen_bounds()?;
         let n = w.n;
         let mut traces = vec![0.0_f64; order + 1]; // traces[k] = tr(W^k)
         traces[1] = w.trace();
@@ -756,13 +772,27 @@ impl PaceBarryLogDet {
             }
         }
 
-        Ok(Self { n, order, traces })
+        Ok(Self {
+            n,
+            order,
+            bounds,
+            traces,
+        })
     }
 
     /// Evaluates `ln |I - rho W| = -sum_{k=1..order} (rho^k / k) * tr(W^k)`.
     pub fn eval(&self, rho: f64) -> Result<f64> {
         if !rho.is_finite() {
             return Err(SpxtError::InvalidInput("rho must be finite".to_string()));
+        }
+        if rho <= self.bounds.rho_min || rho >= self.bounds.rho_max {
+            return Err(SpxtError::InvalidInput(format!(
+                "rho={rho} lies outside stability bounds ({:.6}, {:.6})",
+                self.bounds.rho_min, self.bounds.rho_max
+            )));
+        }
+        if rho == 0.0 {
+            return Ok(0.0);
         }
         let mut sum = 0.0_f64;
         let mut rho_pow = rho;
