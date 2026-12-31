@@ -7,7 +7,6 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 authors = ["Md Deluair Hossen"]
-description = "Sparse-matrix spatial panel econometrics engine (Lee-Yu QML, GS2SLS spatial IV, LeSage-Pace impacts, sparse-LU/Chebyshev/Pace-Barry log-determinants) in Pure Base Rust"
 readme = "README.md"
 keywords = ["econometrics", "spatial-panel", "qml", "gs2sls", "sparse-matrix"]
 categories = ["science", "mathematics", "algorithms"]

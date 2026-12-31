@@ -271,85 +271,169 @@ pub fn mat_vec(r: usize, c: usize, a: &[f64], x: &[f64]) -> Vec<f64> {
     out
 }
 
-/// Computes OLS `(beta, residuals, xtx_inv)` for `n x k` `x` and length-`n` `y`.
+// Reorthogonalized, column-pivoted MGS on equilibrated columns. Q columns
+// are contiguous. R is stored in original column order until backsolve.
+pub(crate) struct PivotQr {
+    pub(crate) order: Vec<usize>,
+    pub(crate) q: Vec<Vec<f64>>,
+    r: Vec<f64>,
+    scale: Vec<f64>,
+}
+
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+impl PivotQr {
+    pub(crate) fn factor(n: usize, p: usize, x: &[f64]) -> Self {
+        let mut cols: Vec<Vec<_>> = (0..p)
+            .map(|j| (0..n).map(|i| x[i * p + j]).collect())
+            .collect();
+        let mut scale = Vec::with_capacity(p);
+        for col in &mut cols {
+            let max = col.iter().map(|v| v.abs()).fold(0., f64::max);
+            if max > 0. {
+                for v in col.iter_mut() {
+                    *v /= max;
+                }
+            }
+            let norm = dot(col, col).sqrt();
+            scale.push(max * norm);
+            if norm > 0. {
+                for v in col {
+                    *v /= norm;
+                }
+            }
+        }
+        let mut order: Vec<_> = (0..p).collect();
+        let mut q = Vec::with_capacity(p);
+        let mut r = vec![0.; p * p];
+        let tol = f64::EPSILON * n.max(p) as f64;
+        for j in 0..p.min(n) {
+            let mut pivot = j;
+            let mut norm2 = 0.;
+            for (i, &idx) in order.iter().enumerate().skip(j) {
+                let d = dot(&cols[idx], &cols[idx]);
+                if d > norm2 {
+                    pivot = i;
+                    norm2 = d;
+                }
+            }
+            let norm = norm2.sqrt();
+            if norm <= tol {
+                break;
+            }
+            order.swap(j, pivot);
+            let idx = order[j];
+            let mut v = std::mem::take(&mut cols[idx]);
+            for vi in &mut v {
+                *vi /= norm;
+            }
+            r[j * p + idx] = norm;
+            for &col in &order[j + 1..] {
+                let u = &mut cols[col];
+                for _ in 0..2 {
+                    let proj = dot(&v, u);
+                    r[j * p + col] += proj;
+                    for (ui, vi) in u.iter_mut().zip(&v) {
+                        *ui -= proj * vi;
+                    }
+                }
+            }
+            q.push(v);
+        }
+        order.truncate(q.len());
+        Self { order, q, r, scale }
+    }
+
+    pub(crate) fn basis(&self, n: usize) -> Vec<f64> {
+        let rank = self.q.len();
+        let mut out = vec![0.; n * rank];
+        for (j, col) in self.q.iter().enumerate() {
+            for (i, &v) in col.iter().enumerate() {
+                out[i * rank + j] = v;
+            }
+        }
+        out
+    }
+
+    // X = Q R P' D, return D^-1 P R^-1 so X times this matrix equals Q.
+    pub(crate) fn inverse_factor(&self) -> Result<Vec<f64>> {
+        let p = self.scale.len();
+        if self.order.len() != p {
+            return Err(SpxtError::SingularMatrix(format!(
+                "pivoted QR rank {} of {p}, retained zero-based columns {:?}",
+                self.order.len(),
+                self.order
+            )));
+        }
+        let mut out = vec![0.; p * p];
+        for i in (0..p).rev() {
+            let idx = self.order[i];
+            for j in i..p {
+                let mut v = f64::from(i == j);
+                for &col in &self.order[i + 1..] {
+                    v -= self.r[i * p + col] * out[col * p + j];
+                }
+                out[idx * p + j] = v / self.r[i * p + idx];
+            }
+        }
+        for (i, row) in out.chunks_mut(p.max(1)).enumerate() {
+            for v in row {
+                *v /= self.scale[i];
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Computes OLS coefficients, residuals and inverse Gram matrix by pivoted QR.
 pub fn ols_solve(
     n: usize,
     k: usize,
     x: &[f64],
     y: &[f64],
 ) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+    if n.checked_mul(k) != Some(x.len())
+        || y.len() != n
+        || !x.iter().chain(y).all(|v| v.is_finite())
+    {
+        return Err(SpxtError::InvalidInput(
+            "invalid OLS dimensions or nonfinite inputs".into(),
+        ));
+    }
     if k == 0 {
         return Ok((Vec::new(), y.to_vec(), Vec::new()));
     }
-    let (xtx, xty) = cross_products(n, k, x, y)?;
-    let xtx_inv = invert_dense(k, &xtx)?;
-    let beta = mat_vec(k, k, &xtx_inv, &xty);
-    let mut resid = vec![0.0_f64; n];
-    for i in 0..n {
-        let mut xb = 0.0;
-        let row = &x[i * k..(i + 1) * k];
-        for j in 0..k {
-            xb += row[j] * beta[j];
+    let qr = PivotQr::factor(n, k, x);
+    let inv = qr.inverse_factor()?;
+    let qty: Vec<_> = qr.q.iter().map(|v| dot(v, y)).collect();
+    let beta = mat_vec(k, k, &inv, &qty);
+    let mut resid = y.to_vec();
+    for (q, b) in qr.q.iter().zip(qty) {
+        for (e, v) in resid.iter_mut().zip(q) {
+            *e -= b * v;
         }
-        resid[i] = y[i] - xb;
     }
-    Ok((beta, resid, xtx_inv))
+    let mut gram = vec![0.; k * k];
+    for (i, row) in inv.chunks_exact(k).enumerate() {
+        for (j, col) in inv.chunks_exact(k).enumerate() {
+            gram[i * k + j] = dot(row, col);
+        }
+    }
+    Ok((beta, resid, gram))
 }
 
-/// Selects linearly independent columns from an `n x p` row-major matrix using pivoted QR.
-/// Returns indices of retained columns and the reduced `n x r` matrix.
+/// Returns independent column indices in pivot order and the corresponding original columns.
 pub fn select_full_rank_columns(n: usize, p: usize, mat: &[f64]) -> (Vec<usize>, Vec<f64>) {
-    if p == 0 || n == 0 {
-        return (Vec::new(), Vec::new());
-    }
-    // Store column-major working copy for pivoted modified Gram-Schmidt with reorthogonalization.
-    let mut cols: Vec<Vec<f64>> = (0..p)
-        .map(|j| (0..n).map(|i| mat[i * p + j]).collect())
-        .collect();
-    let orig_norms: Vec<f64> = cols
-        .iter()
-        .map(|c| c.iter().map(|v| v * v).sum::<f64>().sqrt())
-        .collect();
-    let max_orig = orig_norms.iter().copied().fold(0.0_f64, f64::max);
-    let tol = 1e-10 * max_orig.max(1.0);
-
-    let mut q_basis: Vec<Vec<f64>> = Vec::new();
-    let mut kept = Vec::new();
-
-    for j in 0..p {
-        if orig_norms[j] <= tol {
-            continue;
-        }
-        let mut v = cols[j].clone();
-        // Two passes of Gram-Schmidt for numerical stability.
-        for _ in 0..2 {
-            for q in &q_basis {
-                let dot: f64 = v.iter().zip(q.iter()).map(|(a, b)| a * b).sum();
-                for (vi, qi) in v.iter_mut().zip(q.iter()) {
-                    *vi -= dot * *qi;
-                }
-            }
-        }
-        let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-        if norm > 1e-10 * orig_norms[j] && norm > tol {
-            let inv = 1.0 / norm;
-            for x in &mut v {
-                *x *= inv;
-            }
-            q_basis.push(v);
-            kept.push(j);
-        }
-    }
-    cols.clear();
-
-    let r = kept.len();
-    let mut reduced = vec![0.0_f64; n * r];
+    let order = PivotQr::factor(n, p, mat).order;
+    let mut out = Vec::with_capacity(n * order.len());
     for i in 0..n {
-        for (c_out, &c_in) in kept.iter().enumerate() {
-            reduced[i * r + c_out] = mat[i * p + c_in];
+        for &j in &order {
+            out.push(mat[i * p + j]);
         }
     }
-    (kept, reduced)
+    (order, out)
 }
 
 /// Computes symmetric eigendecomposition `A = V diag(lambda) V^T` via cyclic Jacobi rotations.

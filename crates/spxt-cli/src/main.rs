@@ -11,12 +11,12 @@ use std::process::ExitCode;
 
 use spxt_core::json::{json_f64_vec, json_i64_vec, json_usize_vec, CsvTable, JsonValue};
 use spxt_core::{
-    compute_impacts, compute_impacts_from_gs2sls, compute_impacts_from_qml, estimate_gs2sls,
-    estimate_qml, log_det_i_minus_rho_w, spatial_hausman_test, CoefEstimate, EndogIvInput,
-    Gs2slsConfig, Gs2slsResult, HausmanTestResult, ImpactConfig, ImpactMeasure, ImpactModelSpec,
-    ImpactReport, ImpactSeMethod, ImpactTraceMethod, LeeYuMode, LogDetMethod, PanelEffect,
-    QmlConfig, QmlResult, RegressorImpact, Result, SparseW, SpatialModel, SpatialPanelData,
-    SpxtError, VcovType, WeightNormalization,
+    compute_impacts, compute_impacts_from_gs2sls, compute_impacts_from_qml,
+    estimate_gs2sls_with_vcov, estimate_qml, log_det_i_minus_rho_w, spatial_hausman_test,
+    CoefEstimate, EndogIvInput, Gs2slsConfig, Gs2slsResult, HausmanTestResult, ImpactConfig,
+    ImpactMeasure, ImpactModelSpec, ImpactReport, ImpactSeMethod, ImpactTraceMethod, IvVcov,
+    LeeYuMode, LogDetMethod, PanelEffect, QmlConfig, QmlResult, RegressorImpact, Result, SparseW,
+    SpatialModel, SpatialPanelData, SpxtError, VcovType, WeightNormalization,
 };
 
 fn main() -> ExitCode {
@@ -60,6 +60,7 @@ fn run() -> Result<String> {
     let mut dynamic_flag = false;
     let mut impact_flag = false;
     let mut hausman_flag = false;
+    let mut drop_missing = false;
     let mut pretty = false;
 
     let mut i = 1;
@@ -69,6 +70,7 @@ fn run() -> Result<String> {
                 i += 1;
                 input_path = Some(req_arg(&args, i, "--input")?);
             }
+            "--drop-missing-periods" => drop_missing = true,
             "--csv" => {
                 i += 1;
                 csv_path = Some(req_arg(&args, i, "--csv")?);
@@ -145,6 +147,7 @@ fn run() -> Result<String> {
         run_csv_workflow(
             subcmd,
             &cpath,
+            drop_missing,
             &w1_file,
             w2_path.as_deref(),
             &id_col,
@@ -163,6 +166,11 @@ fn run() -> Result<String> {
             hausman_flag,
         )?
     } else {
+        if drop_missing {
+            return Err(SpxtError::InvalidInput(
+                "--drop-missing-periods requires CSV".into(),
+            ));
+        }
         let raw = match input_path {
             Some(path) => fs::read_to_string(&path)?,
             None => {
@@ -188,6 +196,7 @@ fn run() -> Result<String> {
                 &payload,
                 model_flag.as_deref(),
                 effect_flag.as_deref(),
+                vcov_flag.as_deref(),
                 impact_flag,
             )?,
             "impact" | "estat-impact" => run_impact_json(&payload)?,
@@ -227,6 +236,9 @@ fn help_text() -> String {
         "  spxt <SUBCOMMAND> --input <payload.json> [--pretty]",
         "  spxt <SUBCOMMAND> --csv <panel.csv> --w <weights.csv|json> --x x1,x2 [OPTIONS]",
         "",
+        "  CSV: --drop-missing-periods (static models only)",
+        "  QML: --vcov oim|robust",
+        "  IV: --vcov classical|hc0|hc1|hc2|hc3|crv1|crv2|crv3|hac:LAGS|wild:DRAWS",
         "SUBCOMMANDS:",
         "  spxtregress   Spatial panel QML (SAR/SEM/SDM/SAC, FE/RE, Lee-Yu 2010, dynamic space-time)",
         "  xsmle         Stata-compatible alias for spatial panel QML with optional --impact / --hausman",
@@ -243,6 +255,7 @@ fn help_text() -> String {
 fn run_csv_workflow(
     subcmd: &str,
     csv_path: &str,
+    drop_missing: bool,
     w1_path: &str,
     w2_path: Option<&str>,
     id_col: &str,
@@ -261,7 +274,50 @@ fn run_csv_workflow(
     hausman_flag: bool,
 ) -> Result<JsonValue> {
     let csv_raw = fs::read_to_string(csv_path)?;
-    let table = CsvTable::parse(&csv_raw)?;
+    let mut table = CsvTable::parse(&csv_raw)?;
+    if drop_missing {
+        if dynamic_flag {
+            return Err(SpxtError::InvalidInput(
+                "dropping periods would alter dynamic lags".into(),
+            ));
+        }
+        let names = std::iter::once(y_col).chain(
+            x_cols
+                .iter()
+                .chain(endog_cols)
+                .chain(ext_iv_cols)
+                .map(String::as_str),
+        );
+        let indices = names
+            .map(|name| table.col_index(name))
+            .collect::<Result<Vec<_>>>()?;
+        let times = table.col_i64(time_col)?;
+        let mut bad = std::collections::BTreeSet::new();
+        for (row, &t) in table.rows.iter().zip(&times) {
+            for &j in &indices {
+                let s = &row[j];
+                if matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "" | "na" | "n/a" | "nan" | "null" | "."
+                ) || (s.len() == 2 && s.starts_with('.') && s.as_bytes()[1].is_ascii_lowercase())
+                {
+                    bad.insert(t);
+                }
+            }
+        }
+        if !bad.is_empty() {
+            eprintln!(
+                "dropped {} complete periods containing missing values",
+                bad.len()
+            );
+            table.rows = table
+                .rows
+                .into_iter()
+                .zip(times)
+                .filter_map(|(r, t)| (!bad.contains(&t)).then_some(r))
+                .collect();
+        }
+    }
     let ids = table.col_i64(id_col)?;
     let times = table.col_i64(time_col)?;
     let y = table.col_f64(y_col)?;
@@ -324,7 +380,14 @@ fn run_csv_workflow(
                 effect: parse_effect(effect_flag.unwrap_or("pooled"))?,
                 ..Gs2slsConfig::default()
             };
-            let res = estimate_gs2sls(&panel, &w1, w2.as_ref(), iv_input.as_ref(), &cfg)?;
+            let res = estimate_gs2sls_with_vcov(
+                &panel,
+                &w1,
+                w2.as_ref(),
+                iv_input.as_ref(),
+                &cfg,
+                parse_iv_vcov(vcov_flag.unwrap_or("hc0"))?,
+            )?;
             let impact_rep = if impact_flag {
                 Some(compute_impacts_from_gs2sls(
                     &res,
@@ -677,6 +740,7 @@ fn run_gs2sls_json(
     payload: &JsonValue,
     model_flag: Option<&str>,
     effect_flag: Option<&str>,
+    vcov_flag: Option<&str>,
     impact_flag: bool,
 ) -> Result<JsonValue> {
     let panel = parse_panel_json(payload)?;
@@ -749,6 +813,14 @@ fn run_gs2sls_json(
         } else {
             Vec::new()
         };
+        let rows = panel.y_period_major.len();
+        if rows.checked_mul(k_e) != Some(endog_pm.len())
+            || rows.checked_mul(k_z) != Some(ext_pm.len())
+        {
+            return Err(SpxtError::InvalidInput(
+                "IV arrays must have N*T entries per column".into(),
+            ));
+        }
         let endog_names = match payload.get("endog_names") {
             Some(arr) => {
                 let items = arr.as_array().ok_or_else(|| {
@@ -790,7 +862,17 @@ fn run_gs2sls_json(
         include_wx_in_sac: wx_sac,
     };
 
-    let res = estimate_gs2sls(&panel, &w1, w2.as_ref(), iv.as_ref(), &cfg)?;
+    let kind = vcov_flag
+        .or_else(|| payload.get("vcov").and_then(JsonValue::as_str))
+        .unwrap_or(if het { "hc0" } else { "classical" });
+    let res = estimate_gs2sls_with_vcov(
+        &panel,
+        &w1,
+        w2.as_ref(),
+        iv.as_ref(),
+        &cfg,
+        parse_iv_vcov(kind)?,
+    )?;
     let with_imp = impact_flag
         || payload
             .get("compute_impact")
@@ -1025,7 +1107,7 @@ fn run_suite(payload: &JsonValue) -> Result<JsonValue> {
     if let Some(p) = payload.get("gs2sls_sac") {
         out.insert(
             "gs2sls_sac".to_string(),
-            run_gs2sls_json(p, Some("sac"), Some("pooled"), true)?,
+            run_gs2sls_json(p, Some("sac"), Some("pooled"), None, true)?,
         );
     }
 
@@ -1118,6 +1200,29 @@ fn parse_logdet(s: &str, cheb_ord: usize, pb_probes: usize, seed: u64) -> Result
         other => Err(SpxtError::InvalidInput(format!(
             "unknown logdet method '{other}'"
         ))),
+    }
+}
+
+fn parse_iv_vcov(s: &str) -> Result<IvVcov> {
+    let invalid = || SpxtError::InvalidInput(format!("unknown IV covariance '{s}'"));
+    match s.to_ascii_lowercase().as_str() {
+        "hc0" | "robust" => Ok(IvVcov::Hc0),
+        "hc1" => Ok(IvVcov::Hc1),
+        "hc2" => Ok(IvVcov::Hc2),
+        "hc3" => Ok(IvVcov::Hc3),
+        "crv1" => Ok(IvVcov::Crv1),
+        "crv2" => Ok(IvVcov::Crv2),
+        "crv3" => Ok(IvVcov::Crv3),
+        "classical" => Ok(IvVcov::Classical),
+        other => {
+            let (name, n) = other.split_once(':').ok_or_else(invalid)?;
+            let n = n.parse().map_err(|_| invalid())?;
+            match name {
+                "hac" => Ok(IvVcov::Hac(n)),
+                "wild" => Ok(IvVcov::Wild(n, 42)),
+                _ => Err(invalid()),
+            }
+        }
     }
 }
 

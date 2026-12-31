@@ -97,6 +97,9 @@ impl SparseW {
             if v != 0.0 {
                 let entry = row_maps[r].entry(c).or_insert(0.0);
                 *entry += v;
+                if !entry.is_finite() {
+                    return Err(SpxtError::InvalidInput("weight sum overflow".into()));
+                }
             }
         }
 
@@ -134,7 +137,7 @@ impl SparseW {
         vals: Vec<f64>,
         normalization: WeightNormalization,
     ) -> Result<Self> {
-        if n == 0 || row_ptr.len() != n + 1 || col_idx.len() != vals.len() {
+        if n == 0 || n.checked_add(1) != Some(row_ptr.len()) || col_idx.len() != vals.len() {
             return Err(SpxtError::InvalidInput("invalid CSR arrays".to_string()));
         }
         if row_ptr[0] != 0 || row_ptr[n] != col_idx.len() {
@@ -143,7 +146,7 @@ impl SparseW {
             ));
         }
         for i in 0..n {
-            if row_ptr[i] > row_ptr[i + 1] {
+            if row_ptr[i] > row_ptr[i + 1] || row_ptr[i + 1] > vals.len() {
                 return Err(SpxtError::InvalidInput(
                     "non-monotonic CSR row_ptr".to_string(),
                 ));
@@ -185,6 +188,11 @@ impl SparseW {
 
     /// Constructs a `SparseW` from an `n x n` row-major dense matrix.
     pub fn from_dense(n: usize, dense: &[f64], normalization: WeightNormalization) -> Result<Self> {
+        if n.checked_mul(n).is_none() {
+            return Err(SpxtError::InvalidInput(
+                "dense matrix dimension overflow".into(),
+            ));
+        }
         if dense.len() != n * n {
             return Err(SpxtError::DimensionMismatch {
                 expected: n * n,
@@ -219,7 +227,10 @@ impl SparseW {
                 "grid dimensions must be positive".to_string(),
             ));
         }
-        let n = grid_rows * grid_cols;
+        let n = grid_rows
+            .checked_mul(grid_cols)
+            .filter(|&v| v <= isize::MAX as usize / 64)
+            .ok_or_else(|| SpxtError::InvalidInput("grid size overflow".into()))?;
         let mut rows = Vec::with_capacity(4 * n);
         let mut cols = Vec::with_capacity(4 * n);
         let mut vals = Vec::with_capacity(4 * n);
@@ -262,7 +273,10 @@ impl SparseW {
                 "grid dimensions must be positive".to_string(),
             ));
         }
-        let n = grid_rows * grid_cols;
+        let n = grid_rows
+            .checked_mul(grid_cols)
+            .filter(|&v| v <= isize::MAX as usize / 64)
+            .ok_or_else(|| SpxtError::InvalidInput("grid size overflow".into()))?;
         let mut rows = Vec::with_capacity(8 * n);
         let mut cols = Vec::with_capacity(8 * n);
         let mut vals = Vec::with_capacity(8 * n);
@@ -296,6 +310,14 @@ impl SparseW {
         metric: DistanceMetric,
         normalization: WeightNormalization,
     ) -> Result<Self> {
+        if coords
+            .iter()
+            .any(|&(a, b)| !a.is_finite() || !b.is_finite())
+        {
+            return Err(SpxtError::InvalidInput(
+                "non-finite spatial coordinate".into(),
+            ));
+        }
         let n = coords.len();
         if n < 2 || k == 0 || k >= n {
             return Err(SpxtError::InvalidInput(format!(
@@ -316,7 +338,9 @@ impl SparseW {
                 let d = pair_distance(coords[i], coords[j], metric);
                 dists.push((d, j));
             }
-            dists.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            dists.select_nth_unstable_by(k - 1, |a, b| {
+                a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+            });
             for &(_, j) in dists.iter().take(k) {
                 rows.push(i);
                 cols.push(j);
@@ -334,6 +358,14 @@ impl SparseW {
         metric: DistanceMetric,
         normalization: WeightNormalization,
     ) -> Result<Self> {
+        if coords
+            .iter()
+            .any(|&(a, b)| !a.is_finite() || !b.is_finite())
+        {
+            return Err(SpxtError::InvalidInput(
+                "non-finite spatial coordinate".into(),
+            ));
+        }
         let n = coords.len();
         if n < 2 || !(cutoff.is_finite() && cutoff > 0.0) || !(power.is_finite() && power > 0.0) {
             return Err(SpxtError::InvalidInput(
@@ -574,10 +606,16 @@ impl SparseW {
                 context: "SparseW::mul_dense_row_major".to_string(),
             });
         }
-        let mut out = vec![0.0_f64; self.n * k];
+        let mut out = vec![0.; x.len()];
+        self.mul_dense_into(k, x, &mut out);
+        Ok(out)
+    }
+
+    pub(crate) fn mul_dense_into(&self, k: usize, x: &[f64], out: &mut [f64]) {
         if k == 0 {
-            return Ok(out);
+            return;
         }
+        out.fill(0.);
         for i in 0..self.n {
             let out_row = &mut out[i * k..(i + 1) * k];
             for p in self.row_ptr[i]..self.row_ptr[i + 1] {
@@ -588,7 +626,6 @@ impl SparseW {
                 }
             }
         }
-        Ok(out)
     }
 
     /// Computes the transpose `W^T` in CSR format.

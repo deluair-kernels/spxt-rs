@@ -154,9 +154,12 @@ impl SpatialPanelData {
                 context: "SpatialPanelData unit_id/time_id".to_string(),
             });
         }
-        if x_row_major.len() != n_obs * k_vars {
+        let expected = n_obs
+            .checked_mul(k_vars)
+            .ok_or_else(|| SpxtError::InvalidInput("panel feature count overflow".into()))?;
+        if x_row_major.len() != expected {
             return Err(SpxtError::DimensionMismatch {
-                expected: n_obs * k_vars,
+                expected,
                 got: x_row_major.len(),
                 context: "SpatialPanelData x_row_major".to_string(),
             });
@@ -461,6 +464,9 @@ pub fn estimate_qml(
         }
     }
     if let VcovType::Cluster(ref cl) = config.vcov {
+        if cl.iter().all(|v| Some(v) == cl.first()) {
+            return Err(SpxtError::InvalidInput("need at least two clusters".into()));
+        }
         if cl.len() != n {
             return Err(SpxtError::DimensionMismatch {
                 expected: n,
@@ -499,6 +505,11 @@ pub fn estimate_qml(
     let design = build_fe_or_pooled_design(panel, w1, w2_ref, config)?;
     let p_lin = design.z_names.len();
     let n_obs_eff = design.t_star * design.n_star;
+    if p_lin >= n_obs_eff {
+        return Err(SpxtError::InvalidInput(
+            "insufficient within observations for design".into(),
+        ));
+    }
 
     // Two-Way FE Jacobian correction: ln |F_{N,N-1}' (I - rho W) F_{N,N-1}| = ln|I - rho W| - ln(1 - rho)
     // when active W matrices are row-standardized (Lee & Yu 2010, JoE Theorem 3.1).
@@ -535,6 +546,9 @@ pub fn estimate_qml(
                          param: f64,
                          adj: bool|
      -> Result<f64> {
+        if let Some((tr, _)) = exact_traces(eval, w, param, adj)? {
+            return Ok(-tr);
+        }
         let h = safe_central_step(param, bounds, 5e-4, 2.0);
         let fp1 = logdet_adj(eval, w, param + h, adj)?;
         let fm1 = logdet_adj(eval, w, param - h, adj)?;
@@ -595,18 +609,8 @@ pub fn estimate_qml(
         match config.model {
             SpatialModel::Sar | SpatialModel::Sdm => {
                 let n_rows = design.t_star * n;
-                let (d0, e0, ztz_inv) = ols_solve(n_rows, p_lin, &design.z, &design.y)?;
-                let ztwy = crate::linalg::mat_t_mat(n_rows, p_lin, 1, &design.z, &design.wy);
-                let d1 = mat_vec(p_lin, p_lin, &ztz_inv, &ztwy);
-                let mut e1 = vec![0.0_f64; n_rows];
-                for (i, e1_i) in e1.iter_mut().enumerate() {
-                    let mut pred = 0.0;
-                    let row = &design.z[i * p_lin..(i + 1) * p_lin];
-                    for (j, &d1j) in d1.iter().enumerate() {
-                        pred += row[j] * d1j;
-                    }
-                    *e1_i = design.wy[i] - pred;
-                }
+                let (d0, e0, _) = ols_solve(n_rows, p_lin, &design.z, &design.y)?;
+                let (d1, e1, _) = ols_solve(n_rows, p_lin, &design.z, &design.wy)?;
                 let e00: f64 = e0.iter().map(|v| v * v).sum();
                 let e01: f64 = e0.iter().zip(e1.iter()).map(|(a, b)| a * b).sum();
                 let e11: f64 = e1.iter().map(|v| v * v).sum();
@@ -733,17 +737,8 @@ pub fn estimate_qml(
                         .zip(design.w2z.iter())
                         .map(|(&zi, &wzi)| zi - l_fixed * wzi)
                         .collect();
-                    let (_, e0, ztz_inv) = ols_solve(n_rows, p_lin, &z_r, &y0_r)?;
-                    let zty1 = crate::linalg::mat_t_mat(n_rows, p_lin, 1, &z_r, &y1_r);
-                    let d1 = mat_vec(p_lin, p_lin, &ztz_inv, &zty1);
-                    let mut e1 = vec![0.0_f64; n_rows];
-                    for i in 0..n_rows {
-                        let mut p = 0.0;
-                        for j in 0..p_lin {
-                            p += z_r[i * p_lin + j] * d1[j];
-                        }
-                        e1[i] = y1_r[i] - p;
-                    }
+                    let (_, e0, _) = ols_solve(n_rows, p_lin, &z_r, &y0_r)?;
+                    let (_, e1, _) = ols_solve(n_rows, p_lin, &z_r, &y1_r)?;
                     let e00: f64 = e0.iter().map(|v| v * v).sum();
                     let e01: f64 = e0.iter().zip(e1.iter()).map(|(a, b)| a * b).sum();
                     let e11: f64 = e1.iter().map(|v| v * v).sum();
@@ -822,6 +817,11 @@ pub fn estimate_qml(
             }
         };
 
+    if !sigma2_hat.is_finite() || sigma2_hat <= 0. || !loglik.is_finite() {
+        return Err(SpxtError::SingularMatrix(
+            "invalid residual variance or likelihood".into(),
+        ));
+    }
     // Compute OIM Hessian / covariance matrix at the concentrated optimum.
     let (mut vcov_full, mut hessian_inv_opt) = compute_fe_vcov(
         &design, w1, w2_ref, &eval1, &eval2, bounds1, bounds2, twfe_adj1, twfe_adj2, config,
@@ -1486,59 +1486,31 @@ fn compute_fe_vcov(
     let r_val = rho.unwrap_or(0.0);
     let l_val = lambda.unwrap_or(0.0);
 
-    // Second derivative of ln|I - rho W| with respect to rho: -tr(G^2).
-    let tr_g1_sq = if has_rho {
-        let h = safe_central_step(r_val, bounds1, 1e-4, 1.0);
-        let f0 = eval1.eval(w1, r_val)?;
-        let fp = eval1.eval(w1, r_val + h)?;
-        let fm = eval1.eval(w1, r_val - h)?;
-        let mut d2 = -(fp - 2.0 * f0 + fm) / (h * h);
-        if twfe_adj1 {
-            d2 -= 1.0 / ((1.0 - r_val) * (1.0 - r_val));
+    let traces = |param: Option<f64>,
+                  w: &SparseW,
+                  eval: &LogDetEvaluator,
+                  bounds: StabilityBounds,
+                  adj: bool|
+     -> Result<(f64, f64)> {
+        let Some(r) = param else {
+            return Ok((0., 0.));
+        };
+        if let Some(pair) = exact_traces(eval, w, r, adj)? {
+            return Ok(pair);
         }
-        d2.max(0.0)
-    } else {
-        0.0
+        let h = safe_central_step(r, bounds, 1e-4, 2.);
+        let f0 = eval.eval(w, r)?;
+        let fp = eval.eval(w, r + h)?;
+        let fm = eval.eval(w, r - h)?;
+        let fp2 = eval.eval(w, r + 2. * h)?;
+        let fm2 = eval.eval(w, r - 2. * h)?;
+        let tr = (fp2 - fm2 - 8. * (fp - fm)) / (12. * h);
+        let tr2 = (fp2 + fm2 - 16. * (fp + fm) + 30. * f0) / (12. * h * h);
+        let shift = if adj { 1. / (1. - r) } else { 0. };
+        Ok((tr - shift, tr2 - shift * shift))
     };
-    let tr_g2_sq = if has_lam {
-        let h = safe_central_step(l_val, bounds2, 1e-4, 1.0);
-        let f0 = eval2.eval(w2, l_val)?;
-        let fp = eval2.eval(w2, l_val + h)?;
-        let fm = eval2.eval(w2, l_val - h)?;
-        let mut d2 = -(fp - 2.0 * f0 + fm) / (h * h);
-        if twfe_adj2 {
-            d2 -= 1.0 / ((1.0 - l_val) * (1.0 - l_val));
-        }
-        d2.max(0.0)
-    } else {
-        0.0
-    };
-
-    // Approximate tr(G_1) / tr(G_2) via central diff of logdet (used for unit-level scores & sigma2 cross term).
-    let tr_g1 = if has_rho {
-        let h = safe_central_step(r_val, bounds1, 1e-5, 1.0);
-        let fp = eval1.eval(w1, r_val + h)?;
-        let fm = eval1.eval(w1, r_val - h)?;
-        let mut tr = -(fp - fm) / (2.0 * h);
-        if twfe_adj1 {
-            tr -= 1.0 / (1.0 - r_val);
-        }
-        tr
-    } else {
-        0.0
-    };
-    let tr_g2 = if has_lam {
-        let h = safe_central_step(l_val, bounds2, 1e-5, 1.0);
-        let fp = eval2.eval(w2, l_val + h)?;
-        let fm = eval2.eval(w2, l_val - h)?;
-        let mut tr = -(fp - fm) / (2.0 * h);
-        if twfe_adj2 {
-            tr -= 1.0 / (1.0 - l_val);
-        }
-        tr
-    } else {
-        0.0
-    };
+    let (tr_g1, tr_g1_sq) = traces(rho, w1, eval1, bounds1, twfe_adj1)?;
+    let (tr_g2, tr_g2_sq) = traces(lambda, w2, eval2, bounds2, twfe_adj2)?;
 
     // Construct Information Matrix H (p_full x p_full) = -E[d^2 ll / d theta d theta'].
     let mut info = vec![0.0_f64; p_full * p_full];
@@ -2325,8 +2297,11 @@ fn apply_w_periods_row_major(w: &SparseW, x_pm: &[f64], t: usize, k: usize) -> R
     let stride = n * k;
     let mut out = vec![0.0_f64; t * stride];
     for s in 0..t {
-        let blk = w.mul_dense_row_major(k, &x_pm[s * stride..(s + 1) * stride])?;
-        out[s * stride..(s + 1) * stride].copy_from_slice(&blk);
+        w.mul_dense_into(
+            k,
+            &x_pm[s * stride..(s + 1) * stride],
+            &mut out[s * stride..(s + 1) * stride],
+        );
     }
     Ok(out)
 }
@@ -2354,4 +2329,21 @@ fn safe_central_step(param: f64, bounds: StabilityBounds, desired: f64, order_mu
     let margin = (param - bounds.rho_min).min(bounds.rho_max - param);
     let max_h = (0.45 * margin / order_mult).max(1e-8);
     desired.min(max_h)
+}
+
+fn exact_traces(
+    eval: &LogDetEvaluator,
+    w: &SparseW,
+    r: f64,
+    adj: bool,
+) -> Result<Option<(f64, f64)>> {
+    if let LogDetEvaluator::SparseLu { ordering } = eval {
+        if w.n <= 128 {
+            let lu = crate::SparseLuFactor::factorize_with_ordering(w, r, ordering.clone())?;
+            let (tr, tr2) = lu.trace_g_and_g2(w)?;
+            let shift = if adj { 1. / (1. - r) } else { 0. };
+            return Ok(Some((tr - shift, tr2 - shift * shift)));
+        }
+    }
+    Ok(None)
 }

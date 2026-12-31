@@ -461,11 +461,14 @@ fn exact_sparse_scalars(w: &SparseW, r: f64) -> Result<(f64, f64, f64, f64)> {
             }
             handles.push(s.spawn(move || -> Result<()> {
                 let mut e_j = vec![0.0_f64; n];
+                let mut col = vec![0.; n];
+                let mut y = vec![0.; n];
+                let mut z = vec![0.; n];
                 let mut tr0 = 0.0_f64;
                 let mut tr1 = 0.0_f64;
                 for j in start..end {
                     e_j[j] = 1.0;
-                    let col = lu_ref.solve(&e_j)?;
+                    lu_ref.solve_into(&e_j, &mut col, &mut y, &mut z);
                     e_j[j] = 0.0;
                     tr0 += col[j];
                     // Entry j of W * col = dot(row_j(W), col)
@@ -505,6 +508,22 @@ pub fn compute_impacts(
 ) -> Result<ImpactReport> {
     let k = spec.var_names.len();
     let p = spec.params.len();
+    if spec.beta_indices.len() != k
+        || spec.theta_indices.as_ref().is_some_and(|v| v.len() != k)
+        || spec
+            .beta_indices
+            .iter()
+            .chain(spec.theta_indices.iter().flatten())
+            .chain(&spec.rho_index)
+            .chain(&spec.tau_index)
+            .chain(&spec.eta_index)
+            .any(|&idx| idx >= p)
+        || spec.params.iter().chain(&spec.vcov).any(|v| !v.is_finite())
+    {
+        return Err(SpxtError::InvalidInput(
+            "invalid impact indices or non-finite parameters/covariance".into(),
+        ));
+    }
     if spec.vcov.len() != p * p {
         return Err(SpxtError::DimensionMismatch {
             expected: p * p,
@@ -527,6 +546,29 @@ pub fn compute_impacts(
         }
     };
 
+    // On a normalized path the finite spectrum gives exact draw-specific
+    // multipliers even near the unit root where a short Neumann sum fails.
+    let path = matches!(config.trace_method, ImpactTraceMethod::ExactSparseSolve)
+        && w.n >= 2
+        && (0..w.n).all(|i| {
+            let entries = w.row_ptr[i]..w.row_ptr[i + 1];
+            let degree = if i == 0 || i + 1 == w.n { 1 } else { 2 };
+            entries.len() == degree
+                && entries
+                    .into_iter()
+                    .all(|j| w.col_idx[j].abs_diff(i) == 1 && w.vals[j] == 1. / degree as f64)
+        });
+    let spectrum = path.then(|| crate::chain::spectrum(w.n));
+    let path_scalars = |ev: &[f64], r: f64| {
+        let (mut a0, mut a1) = (0., 0.);
+        for &v in ev {
+            let m = 1. / (1. - r * v);
+            a0 += m;
+            a1 += v * m;
+        }
+        let total = 1. / (1. - r);
+        (a0 / ev.len() as f64, a1 / ev.len() as f64, total, total)
+    };
     // Prepare Neumann moments if needed (either Neumann trace method OR Monte Carlo SEs).
     let neumann_info = match config.trace_method {
         ImpactTraceMethod::Neumann {
@@ -535,6 +577,7 @@ pub fn compute_impacts(
             seed,
         } => Some((NeumannMoments::prepare(w, order, mc_probes, seed)?, order)),
         ImpactTraceMethod::ExactSparseSolve => match config.se_method {
+            ImpactSeMethod::MonteCarlo { .. } if path => None,
             ImpactSeMethod::MonteCarlo { seed, .. } => {
                 let probes = if w.n <= 600 {
                     0
@@ -552,7 +595,13 @@ pub fn compute_impacts(
 
     let get_scalars = |r: f64| -> Result<(f64, f64, f64, f64)> {
         match config.trace_method {
-            ImpactTraceMethod::ExactSparseSolve => exact_sparse_scalars(w, r),
+            ImpactTraceMethod::ExactSparseSolve => {
+                if let Some(ev) = &spectrum {
+                    Ok(path_scalars(ev, r))
+                } else {
+                    exact_sparse_scalars(w, r)
+                }
+            }
             ImpactTraceMethod::Neumann { order, .. } => {
                 let (ref nm, _) = neumann_info.as_ref().ok_or_else(|| {
                     SpxtError::InvalidInput("missing Neumann moments".to_string())
@@ -629,12 +678,17 @@ pub fn compute_impacts(
                     "Monte Carlo draws must be >= 2".to_string(),
                 ));
             }
-            let (ref nm, ord_ref) = neumann_info.as_ref().ok_or_else(|| {
-                SpxtError::InvalidInput("missing Neumann moments for MC".to_string())
-            })?;
-            let ord = *ord_ref;
-            // Optional exact-point shift so Neumann SE draws stay centered if trace_method == ExactSparseSolve.
-            let nm_sr = nm.eval_scalars(r_sr, ord);
+            // Exact path spectrum or truncated draw multipliers recentered at the point estimate.
+            let draw_scalars = |r: f64| -> Result<(f64, f64, f64, f64)> {
+                if let Some(ev) = &spectrum {
+                    return Ok(path_scalars(ev, r));
+                }
+                let (nm, order) = neumann_info.as_ref().ok_or_else(|| {
+                    SpxtError::InvalidInput("missing Neumann moments for MC".into())
+                })?;
+                Ok(nm.eval_scalars(r, *order))
+            };
+            let nm_sr = draw_scalars(r_sr)?;
             let sr_bias = (
                 sc_sr.0 - nm_sr.0,
                 sc_sr.1 - nm_sr.1,
@@ -643,7 +697,7 @@ pub fn compute_impacts(
             );
             let lr_bias = if is_dynamic {
                 let (r_lr, _) = eval_mode(&spec.params, true);
-                let nm_lr = nm.eval_scalars(r_lr, ord);
+                let nm_lr = draw_scalars(r_lr)?;
                 let sc = sc_lr.unwrap_or(nm_lr);
                 Some((
                     sc.0 - nm_lr.0,
@@ -676,6 +730,7 @@ pub fn compute_impacts(
                     let factor_ref = &factor;
                     handles.push(s.spawn(move || -> Result<()> {
                         let mut z = vec![0.0_f64; p];
+                        let mut draw_p = vec![0.; p];
                         for d_idx in start..end {
                             let mut rng = Rng64::from_seed(
                                 seed ^ ((d_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
@@ -683,16 +738,18 @@ pub fn compute_impacts(
                             for zi in &mut z {
                                 *zi = rng.next_normal();
                             }
-                            let delta_draw = mat_vec(p, p, factor_ref, &z);
-                            let mut draw_p = spec.params.clone();
-                            for i in 0..p {
-                                draw_p[i] += delta_draw[i];
+                            for ((v, mu), row) in draw_p
+                                .iter_mut()
+                                .zip(&spec.params)
+                                .zip(factor_ref.chunks_exact(p.max(1)))
+                            {
+                                *v = mu + row.iter().zip(&z).map(|(a, b)| a * b).sum::<f64>();
                             }
                             let (r_d_sr, _) = eval_mode(&draw_p, false);
                             if r_d_sr <= bounds.rho_min + 1e-4 || r_d_sr >= bounds.rho_max - 1e-4 {
                                 continue;
                             }
-                            let mut sc_d_sr = nm.eval_scalars(r_d_sr, ord);
+                            let mut sc_d_sr = draw_scalars(r_d_sr)?;
                             sc_d_sr.0 += sr_bias.0;
                             sc_d_sr.1 += sr_bias.1;
                             sc_d_sr.2 += sr_bias.2;
@@ -710,7 +767,7 @@ pub fn compute_impacts(
                                 {
                                     continue;
                                 }
-                                let mut sc_d_lr = nm.eval_scalars(r_d_lr, ord);
+                                let mut sc_d_lr = draw_scalars(r_d_lr)?;
                                 if let Some(lb) = lr_bias {
                                     sc_d_lr.0 += lb.0;
                                     sc_d_lr.1 += lb.1;
@@ -818,7 +875,7 @@ where
 
     // Derivative of scalar traces wrt effective spatial persistence `r`: central difference bounded inside stability domain.
     let margin = (r0 - bounds.rho_min).min(bounds.rho_max - r0);
-    let h = 1e-4_f64.min((0.45 * margin).max(1e-8));
+    let h = 1e-5_f64.min(1e-4 * margin);
     let (da0_dr, da1_dr, db0_dr, db1_dr) =
         if spec.rho_index.is_some() || (long_run && spec.eta_index.is_some()) {
             let scp = get_scalars(r0 + h)?;

@@ -10,8 +10,7 @@
 
 use crate::error::{Result, SpxtError};
 use crate::linalg::{
-    brent_min_with_scan, invert_dense, mat_mul, mat_t_mat, mat_vec, select_full_rank_columns,
-    two_sided_p_normal,
+    brent_min_with_scan, mat_mul, mat_t_mat, mat_vec, ols_solve, two_sided_p_normal, PivotQr,
 };
 use crate::qml::{CoefEstimate, PanelEffect, SpatialModel, SpatialPanelData};
 use crate::sparse_w::{SparseW, StabilityBounds, WeightNormalization};
@@ -96,7 +95,7 @@ pub struct Gs2slsResult {
     pub full_params: Vec<f64>,
     /// Heteroskedastic-consistent (or homoskedastic) covariance matrix of `full_params`.
     pub vcov_full: Vec<f64>,
-    /// First-stage Cragg-Donald / F-statistic summary for instruments (mean partial F across instrumented columns).
+    /// Minimum conventional excluded-instrument partial F in stage one (zero when unavailable).
     pub first_stage_f_min: f64,
     /// Stability bounds of `W1`.
     pub stability_w1: StabilityBounds,
@@ -109,6 +108,23 @@ pub fn estimate_gs2sls(
     w2: Option<&SparseW>,
     iv: Option<&EndogIvInput>,
     config: &Gs2slsConfig,
+) -> Result<Gs2slsResult> {
+    let kind = if config.heteroskedastic_gmm {
+        crate::IvVcov::Hc0
+    } else {
+        crate::IvVcov::Classical
+    };
+    estimate_gs2sls_with_vcov(panel, w1, w2, iv, config, kind)
+}
+
+/// Fit GS2SLS with explicit final-stage covariance, separate from KP weighting.
+pub fn estimate_gs2sls_with_vcov(
+    panel: &SpatialPanelData,
+    w1: &SparseW,
+    w2: Option<&SparseW>,
+    iv: Option<&EndogIvInput>,
+    config: &Gs2slsConfig,
+    kind: crate::IvVcov,
 ) -> Result<Gs2slsResult> {
     if config.effect == PanelEffect::RandomEffects {
         return Err(SpxtError::InvalidInput(
@@ -147,6 +163,9 @@ pub fn estimate_gs2sls(
     }
     let empty_iv = EndogIvInput::default();
     let iv_ref = iv.unwrap_or(&empty_iv);
+    if n_obs.checked_mul(iv_ref.k_endog).is_none() || n_obs.checked_mul(iv_ref.k_ext).is_none() {
+        return Err(SpxtError::InvalidInput("IV feature count overflow".into()));
+    }
     if iv_ref.endog_period_major.len() != n_obs * iv_ref.k_endog {
         return Err(SpxtError::DimensionMismatch {
             expected: n_obs * iv_ref.k_endog,
@@ -260,7 +279,8 @@ pub fn estimate_gs2sls(
 
     // Build exogenous instrument pool H_raw:
     // [X, W1 X, ..., W1^q X, W2 X (if W2 != W1), Z_ext, W1 Z_ext, ..., W1^q Z_ext, _cons?]
-    let q_order = config.instrument_lag_order.max(1);
+    // Higher powers are in the span of I through W^(N-1) by Cayley-Hamilton.
+    let q_order = config.instrument_lag_order.max(1).min(n - 1);
     let mut h_blocks: Vec<(usize, Vec<f64>)> = Vec::new();
     if k > 0 {
         h_blocks.push((k, panel.x_period_major.clone()));
@@ -309,38 +329,41 @@ pub fn estimate_gs2sls(
     let n_rows = t_star * n;
 
     // Select full-rank linearly independent columns of H_tr.
-    let (_kept_h, h_full) = select_full_rank_columns(n_rows, q_raw_cols, &h_tr);
-    let q_eff = if h_full.is_empty() {
-        0
-    } else {
-        h_full.len() / n_rows
-    };
+    let h_qr = PivotQr::factor(n_rows, q_raw_cols, &h_tr);
+    let q_eff = h_qr.order.len();
+    let h_full = h_qr.basis(n_rows);
+    drop(h_qr);
+    if n_star * t_star <= p_total || p_total == 0 {
+        return Err(SpxtError::InvalidInput(
+            "need regressors and positive residual degrees of freedom".into(),
+        ));
+    }
     if q_eff < p_total {
         return Err(SpxtError::InvalidInput(format!(
             "underidentified GS2SLS model: {p_total} regressors require >= {p_total} independent instruments (got {q_eff})"
         )));
     }
 
-    // Precompute H'H and (H'H)^{-1} (shared across Step 1 and Step 3).
-    let hth = mat_t_mat(n_rows, q_eff, q_eff, &h_full, &h_full);
-    let hth_inv = invert_dense(q_eff, &hth)?;
-
+    // Instruments are the orthonormal basis of their column space.
     // Step 1: 2SLS on (y_tr, z_tr, h_full) -> delta_1, residuals u_hat.
-    let (delta_1, u_hat, fs_f_min) =
-        two_sls_solve(n_rows, p_total, q_eff, &y_tr, &z_tr, &h_full, &hth_inv)?;
+    let (delta_1, u_hat) = two_sls_solve(n_rows, p_total, q_eff, &y_tr, &z_tr, &h_full)?;
 
+    let mut endogenous: Vec<_> = (endog_start..endog_start + iv_ref.k_endog).collect();
+    if has_rho {
+        endogenous.push(p_lin);
+    }
+    let fs_f_min = partial_f(n_star * t_star, p_total, q_eff, &z_tr, &h_full, &endogenous)?;
     if !has_lam {
         // Pure SAR / SDM / IV-SAR (no spatial error AR parameter lambda): Step 1 IS the GS2SLS estimator!
-        let (vcov, sigma2) = compute_2sls_vcov(
-            n_rows,
+        let (vcov, sigma2) = crate::iv_vcov::covariance(
+            n,
             n_star * t_star,
             p_total,
             q_eff,
             &z_tr,
             &h_full,
-            &hth_inv,
             &u_hat,
-            config.heteroskedastic_gmm,
+            kind,
         )?;
         return build_gs2sls_result(
             config,
@@ -380,7 +403,6 @@ pub fn estimate_gs2sls(
         &u_hat,
         &z_tr,
         &h_full,
-        &hth_inv,
         p_total,
         q_eff,
         lam_lo,
@@ -401,18 +423,16 @@ pub fn estimate_gs2sls(
         z_star[i] = z_tr[i] - lam_hat * w2z_tr[i];
     }
 
-    let (delta_gs, eps_hat, fs_f_gs) =
-        two_sls_solve(n_rows, p_total, q_eff, &y_star, &z_star, &h_full, &hth_inv)?;
-    let (vcov_gs, sigma2_gs) = compute_2sls_vcov(
-        n_rows,
+    let (delta_gs, eps_hat) = two_sls_solve(n_rows, p_total, q_eff, &y_star, &z_star, &h_full)?;
+    let (vcov_gs, sigma2_gs) = crate::iv_vcov::covariance(
+        n,
         n_star * t_star,
         p_total,
         q_eff,
         &z_star,
         &h_full,
-        &hth_inv,
         &eps_hat,
-        config.heteroskedastic_gmm,
+        kind,
     )?;
 
     build_gs2sls_result(
@@ -431,7 +451,7 @@ pub fn estimate_gs2sls(
         Some(lam_se),
         sigma2_gs,
         vcov_gs,
-        fs_f_min.min(fs_f_gs),
+        fs_f_min,
         bounds1,
     )
 }
@@ -444,19 +464,11 @@ fn two_sls_solve(
     y: &[f64],
     z: &[f64],
     h: &[f64],
-    hth_inv: &[f64],
-) -> Result<(Vec<f64>, Vec<f64>, f64)> {
+) -> Result<(Vec<f64>, Vec<f64>)> {
     // H' Z (q x p) and H' y (q x 1)
     let htz = mat_t_mat(n_rows, q, p, h, z);
     let hty = mat_t_mat(n_rows, q, 1, h, y);
-    // Projection coefficients Gamma = (H'H)^{-1} (H' Z) (q x p)
-    let gamma = mat_mul(q, q, p, hth_inv, &htz);
-    // Z_hat = H * Gamma (n_rows x p), or directly Z' P_H Z = (H'Z)' * Gamma (p x p)
-    let z_ph_z = mat_t_mat(q, p, p, &htz, &gamma);
-    let z_ph_y = mat_t_mat(q, p, 1, &gamma, &hty);
-    let z_ph_z_inv = invert_dense(p, &z_ph_z)?;
-    let delta = mat_vec(p, p, &z_ph_z_inv, &z_ph_y);
-
+    let (delta, _, _) = ols_solve(q, p, &htz, &hty)?;
     // Residuals u = y - Z * delta
     let mut resid = vec![0.0_f64; n_rows];
     for i in 0..n_rows {
@@ -468,79 +480,41 @@ fn two_sls_solve(
         resid[i] = y[i] - pred;
     }
 
-    // Approximate minimum first-stage F-statistic for columns of Z onto H.
-    let mut min_f = f64::INFINITY;
-    for j in 0..p {
-        let mut zj_norm2 = 0.0;
-        for i in 0..n_rows {
-            let v = z[i * p + j];
-            zj_norm2 += v * v;
-        }
-        let mut explained = 0.0;
-        for r in 0..q {
-            explained += htz[r * p + j] * gamma[r * p + j];
-        }
-        let ess = (zj_norm2 - explained).max(1e-24);
-        let f_j = (explained / (q as f64)) / (ess / ((n_rows.saturating_sub(q)).max(1) as f64));
-        if f_j < min_f {
-            min_f = f_j;
-        }
-    }
-    if !min_f.is_finite() {
-        min_f = 0.0;
-    }
-
-    Ok((delta, resid, min_f))
+    Ok((delta, resid))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compute_2sls_vcov(
-    n_rows: usize,
-    n_dof: usize,
-    p: usize,
-    q: usize,
-    z: &[f64],
-    h: &[f64],
-    hth_inv: &[f64],
-    resid: &[f64],
-    het_robust: bool,
-) -> Result<(Vec<f64>, f64)> {
-    let htz = mat_t_mat(n_rows, q, p, h, z);
-    let gamma = mat_mul(q, q, p, hth_inv, &htz); // (q x p)
-    let z_ph_z = mat_t_mat(q, p, p, &htz, &gamma);
-    let bread = invert_dense(p, &z_ph_z)?;
-    let sse: f64 = resid.iter().map(|e| e * e).sum();
-    let sigma2 = sse / (n_dof.saturating_sub(p).max(1) as f64);
-
-    if !het_robust {
-        let mut vcov = bread;
-        for v in &mut vcov {
-            *v *= sigma2;
-        }
-        return Ok((vcov, sigma2));
+fn partial_f(df: usize, p: usize, q: usize, z: &[f64], h: &[f64], endog: &[usize]) -> Result<f64> {
+    if endog.is_empty() || df <= q {
+        return Ok(0.);
     }
-
-    // Z_hat = H * Gamma (n_rows x p), meat = Z_hat' diag(resid^2) Z_hat
-    let z_hat = mat_mul(n_rows, q, p, h, &gamma);
-    let mut meat = vec![0.0_f64; p * p];
-    for i in 0..n_rows {
-        let w_i = resid[i] * resid[i];
-        let row = &z_hat[i * p..(i + 1) * p];
-        for a in 0..p {
-            let ra = w_i * row[a];
-            for b in a..p {
-                meat[a * p + b] += ra * row[b];
+    let n = z.len() / p;
+    let k = p - endog.len();
+    let mut included = Vec::with_capacity(n * k);
+    for row in z.chunks_exact(p) {
+        for (j, &value) in row.iter().enumerate() {
+            if !endog.contains(&j) {
+                included.push(value);
             }
         }
     }
-    for a in 0..p {
-        for b in 0..a {
-            meat[a * p + b] = meat[b * p + a];
+    let mut min_f = f64::INFINITY;
+    for &j in endog {
+        let target: Vec<_> = z.chunks_exact(p).map(|row| row[j]).collect();
+        let (_, restricted, _) = ols_solve(n, k, &included, &target)?;
+        let coeff = mat_t_mat(n, q, 1, h, &target);
+        let unrestricted: f64 = mat_vec(n, q, h, &coeff)
+            .iter()
+            .zip(target)
+            .map(|(v, y)| (y - v).powi(2))
+            .sum();
+        let rss: f64 = restricted.iter().map(|v| v * v).sum();
+        if unrestricted <= 0. {
+            return Err(SpxtError::SingularMatrix("perfect first-stage fit".into()));
         }
+        min_f = min_f
+            .min((rss - unrestricted).max(0.) / unrestricted * (df - q) as f64 / (q - k) as f64);
     }
-    let tmp = mat_mul(p, p, p, &bread, &meat);
-    let vcov = mat_mul(p, p, p, &tmp, &bread);
-    Ok((vcov, sigma2))
+    Ok(min_f)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -551,7 +525,6 @@ fn estimate_kp_gmm_lambda(
     u: &[f64],
     z: &[f64],
     h: &[f64],
-    hth_inv: &[f64],
     p_total: usize,
     q_eff: usize,
     lam_lo: f64,
@@ -583,8 +556,8 @@ fn estimate_kp_gmm_lambda(
             let ui = u[idx];
             let wui = wu[idx];
             let wwui = wwu[idx];
-            let dd1 = if het_robust { d1[i] } else { 0.0 };
-            let dd2 = if het_robust { d2[i] } else { 0.0 };
+            let dd1 = d1[i];
+            let dd2 = d2[i];
 
             // Moment 1: A1 = W2'W2 - dd1 * I
             g_vec[0] += wui * wui - dd1 * ui * ui;
@@ -610,15 +583,40 @@ fn estimate_kp_gmm_lambda(
         let m1 = g_vec[1] - g_mat[2] * lam - g_mat[3] * lam * lam;
         m0 * (w_inv[0] * m0 + w_inv[1] * m1) + m1 * (w_inv[2] * m0 + w_inv[3] * m1)
     };
-    let eye2 = [1.0, 0.0, 0.0, 1.0];
-    let (lam_1, _) = brent_min_with_scan(
-        |l| Ok(obj_weighted(l, &eye2)),
-        lam_lo,
-        lam_hi,
-        21,
-        1e-10,
-        60,
-    )?;
+    // The objective is quartic. Refine the bracketed minimum using the
+    // analytic first and second derivatives to avoid cancellation in Q.
+    let optimize = |weight: &[f64; 4]| -> Result<f64> {
+        let (mut l, _) = brent_min_with_scan(
+            |l| Ok(obj_weighted(l, weight)),
+            lam_lo,
+            lam_hi,
+            21,
+            1e-11,
+            80,
+        )?;
+        let product = |x: [f64; 2], y: [f64; 2]| {
+            x[0] * (weight[0] * y[0] + weight[1] * y[1])
+                + x[1] * (weight[2] * y[0] + weight[3] * y[1])
+        };
+        for _ in 0..4 {
+            let m = [
+                g_vec[0] - l * (g_mat[0] + l * g_mat[1]),
+                g_vec[1] - l * (g_mat[2] + l * g_mat[3]),
+            ];
+            let j = [g_mat[0] + 2. * l * g_mat[1], g_mat[2] + 2. * l * g_mat[3]];
+            let curvature = product(j, j) - 2. * product([g_mat[1], g_mat[3]], m);
+            if curvature <= 0. {
+                break;
+            }
+            let delta = product(j, m) / curvature;
+            if !delta.is_finite() || delta.abs() > 1e-5 {
+                break;
+            }
+            l = (l + delta).clamp(lam_lo, lam_hi);
+        }
+        Ok(l)
+    };
+    let lam_1 = optimize(&[1., 0., 0., 1.])?;
 
     // Step 2b: Compute KP (2010) heteroskedastic-consistent moment covariance Psi (2x2).
     let mut eps_hat = vec![0.0_f64; n_rows];
@@ -629,9 +627,9 @@ fn estimate_kp_gmm_lambda(
     let w2t = w2.transpose();
     // Form A1_star = W2' W2 - diag(d1) and A2_star = 0.5*(W2 + W2') - diag(d2) as sparse matrices for O(nnz) Psi.
     let a1_raw = w2t.spgemm(w2)?;
-    let a1_star = zero_diagonal_if(&a1_raw, het_robust)?;
+    let a1_star = zero_diagonal(&a1_raw)?;
     let a2_raw = sym_average_csr(w2, &w2t)?;
-    let a2_star = zero_diagonal_if(&a2_raw, het_robust)?;
+    let a2_star = zero_diagonal(&a2_raw)?;
 
     // Compute A_r_star * eps_hat for linear correction vectors a_r.
     let a1_eps = apply_w_periods(&a1_star, &eps_hat, t_star)?;
@@ -643,10 +641,8 @@ fn estimate_kp_gmm_lambda(
         z_star_1[i] = z[i] - lam_1 * w2z[i];
     }
     let htz = mat_t_mat(n_rows, q_eff, p_total, h, z);
-    let gamma = mat_mul(q_eff, q_eff, p_total, hth_inv, &htz);
-    let z_ph_z = mat_t_mat(q_eff, p_total, p_total, &htz, &gamma);
-    let z_ph_z_inv = invert_dense(p_total, &z_ph_z)?;
-    let p_h_z = mat_mul(n_rows, q_eff, p_total, h, &gamma); // P_H Z (n_rows x p)
+    let (_, _, z_ph_z_inv) = ols_solve(q_eff, p_total, &htz, &vec![0.; q_eff])?;
+    let p_h_z = mat_mul(n_rows, q_eff, p_total, h, &htz); // P_H Z (n_rows x p)
 
     let alpha1 = mat_t_mat(n_rows, p_total, 1, &z_star_1, &a1_eps);
     let alpha2 = mat_t_mat(n_rows, p_total, 1, &z_star_1, &a2_eps);
@@ -657,8 +653,17 @@ fn estimate_kp_gmm_lambda(
 
     let mut psi = [0.0_f64; 4];
     let scale_psi = 1.0 / ((n_rows as f64) * (n_rows as f64));
+    let common_sd = if het_robust {
+        None
+    } else {
+        Some(vec![
+            (eps_hat.iter().map(|v| v * v).sum::<f64>() * inv_nt)
+                .sqrt();
+            n
+        ])
+    };
     for s in 0..t_star {
-        let eps_s = &eps_hat[s * n..(s + 1) * n];
+        let eps_s = common_sd.as_deref().unwrap_or(&eps_hat[s * n..(s + 1) * n]);
         // Quadratic trace term: 2 * sum_{i,j} A_{r,ij} A_{s,ij} eps_i^2 eps_j^2
         psi[0] += 2.0 * weighted_hadamard_trace(&a1_star, &a1_star, eps_s);
         let cross = 2.0 * weighted_hadamard_trace(&a1_star, &a2_star, eps_s);
@@ -683,38 +688,34 @@ fn estimate_kp_gmm_lambda(
     }
 
     let det_psi = psi[0] * psi[3] - psi[1] * psi[2];
-    let (lam_2, psi_inv) = if det_psi > 1e-24 * psi[0].abs().max(psi[3].abs()).max(1e-12) {
-        let inv_det = 1.0 / det_psi;
-        let pi = [
-            psi[3] * inv_det,
-            -psi[1] * inv_det,
-            -psi[2] * inv_det,
-            psi[0] * inv_det,
-        ];
-        let (l2, _) =
-            brent_min_with_scan(|l| Ok(obj_weighted(l, &pi)), lam_lo, lam_hi, 21, 1e-10, 60)?;
-        (l2, pi)
-    } else {
-        (lam_1, eye2)
-    };
+    if !det_psi.is_finite() || det_psi <= 64. * f64::EPSILON * psi[0] * psi[3] {
+        return Err(SpxtError::SingularMatrix(
+            "KP moment covariance is rank deficient".into(),
+        ));
+    }
+    let psi_inv = [
+        psi[3] / det_psi,
+        -psi[1] / det_psi,
+        -psi[2] / det_psi,
+        psi[0] / det_psi,
+    ];
+    let lam_2 = optimize(&psi_inv)?;
 
-    // Asymptotic variance of lam_2: (J' Psi^{-1} J)^{-1} / 1 (since Psi already has 1/N^2 scaling!).
+    // Psi already includes the squared sample-size denominator.
     let j0 = g_mat[0] + 2.0 * g_mat[1] * lam_2;
     let j1 = g_mat[2] + 2.0 * g_mat[3] * lam_2;
     let info_lam =
         j0 * (psi_inv[0] * j0 + psi_inv[1] * j1) + j1 * (psi_inv[2] * j0 + psi_inv[3] * j1);
-    let lam_se = if info_lam > 1e-20 {
-        (1.0 / info_lam).sqrt()
-    } else {
-        0.0
-    };
+    if !info_lam.is_finite() || info_lam <= 0. {
+        return Err(SpxtError::SingularMatrix(
+            "unidentified spatial error coefficient".into(),
+        ));
+    }
+    let lam_se = info_lam.sqrt().recip();
     Ok((lam_2, lam_se))
 }
 
-fn zero_diagonal_if(w: &SparseW, zero_diag: bool) -> Result<SparseW> {
-    if !zero_diag {
-        return Ok(w.clone());
-    }
+fn zero_diagonal(w: &SparseW) -> Result<SparseW> {
     let n = w.n;
     let mut row_ptr = Vec::with_capacity(n + 1);
     let mut col_idx = Vec::with_capacity(w.nnz());
@@ -1019,8 +1020,11 @@ fn apply_w_periods_mat(w: &SparseW, x_pm: &[f64], t: usize, cols: usize) -> Resu
     let stride = n * cols;
     let mut out = vec![0.0_f64; t * stride];
     for s in 0..t {
-        let blk = w.mul_dense_row_major(cols, &x_pm[s * stride..(s + 1) * stride])?;
-        out[s * stride..(s + 1) * stride].copy_from_slice(&blk);
+        w.mul_dense_into(
+            cols,
+            &x_pm[s * stride..(s + 1) * stride],
+            &mut out[s * stride..(s + 1) * stride],
+        );
     }
     Ok(out)
 }

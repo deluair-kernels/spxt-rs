@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic synthetic spatial panel dataset generator for spxt-rs parity & scale benchmarks."""
+"""Deterministic synthetic spatial panel dataset generator for spxt-rs regression checks."""
 
 from __future__ import annotations
 
@@ -270,37 +270,4 @@ def generate_parity_suite() -> dict:
             "impact_se": "delta",
         },
         "gs2sls_sac": _sim_gs2sls_sac(w_12, w_12_q, 4, 0.40, 0.35, np.array([1.5, -0.8]), 1.25, 107),
-    }
-
-
-def generate_scale_fixture(grid_rows: int = 50, grid_cols: int = 60, n_periods: int = 10) -> dict:
-    """Generates N=3,000, T=10, K=3 sparse SDM fixture (30,000 panel observations)."""
-    w = rook_grid_csr(grid_rows, grid_cols, True)
-    y_pm, x_pm = _sim_static_panel(
-        w,
-        w,
-        n_periods,
-        0.42,
-        0.0,
-        np.array([1.2, -0.7, 0.5]),
-        np.array([0.45, -0.25, 0.15]),
-        0.4,
-        1.0,
-        False,
-        2026,
-    )
-    return {
-        "n_units": grid_rows * grid_cols,
-        "n_periods": n_periods,
-        "k_vars": 3,
-        "y_period_major": y_pm.tolist(),
-        "x_period_major": x_pm.tolist(),
-        "w1": {
-            "kind": "rook_grid",
-            "grid_rows": grid_rows,
-            "grid_cols": grid_cols,
-            "normalization": "row",
-        },
-        "logdet": "chebyshev",
-        "chebyshev_order": 20,
     }

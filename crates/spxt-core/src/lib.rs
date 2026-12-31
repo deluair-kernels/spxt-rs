@@ -23,9 +23,12 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod chain;
 pub mod error;
 pub mod gs2sls;
 pub mod impact;
+mod iv_vcov;
+pub use iv_vcov::IvVcov;
 pub mod json;
 pub mod linalg;
 pub mod logdet;
@@ -33,7 +36,9 @@ pub mod qml;
 pub mod sparse_w;
 
 pub use error::{Result, SpxtError};
-pub use gs2sls::{estimate_gs2sls, EndogIvInput, Gs2slsConfig, Gs2slsResult};
+pub use gs2sls::{
+    estimate_gs2sls, estimate_gs2sls_with_vcov, EndogIvInput, Gs2slsConfig, Gs2slsResult,
+};
 pub use impact::{
     compute_impacts, compute_impacts_from_gs2sls, compute_impacts_from_qml, ImpactConfig,
     ImpactMeasure, ImpactModelSpec, ImpactReport, ImpactSeMethod, ImpactTraceMethod,

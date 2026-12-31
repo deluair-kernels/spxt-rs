@@ -91,14 +91,12 @@ impl RcmOrdering {
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
         for (i, adj_slot) in adj.iter_mut().enumerate() {
             let mut nbrs: Vec<usize> = Vec::new();
-            for p in w.row_ptr[i]..w.row_ptr[i + 1] {
-                let c = w.col_idx[p];
+            for &c in &w.col_idx[w.row_ptr[i]..w.row_ptr[i + 1]] {
                 if c != i {
                     nbrs.push(c);
                 }
             }
-            for p in wt.row_ptr[i]..wt.row_ptr[i + 1] {
-                let c = wt.col_idx[p];
+            for &c in &wt.col_idx[wt.row_ptr[i]..wt.row_ptr[i + 1]] {
                 if c != i {
                     nbrs.push(c);
                 }
@@ -218,6 +216,16 @@ impl SparseLuFactor {
         let n = w.n;
         if !rho.is_finite() {
             return Err(SpxtError::InvalidInput("rho must be finite".to_string()));
+        }
+        if ordering.perm.len() != n
+            || ordering.inv_perm.len() != n
+            || ordering
+                .perm
+                .iter()
+                .enumerate()
+                .any(|(i, &j)| ordering.inv_perm.get(j) != Some(&i))
+        {
+            return Err(SpxtError::InvalidInput("invalid RCM permutation".into()));
         }
         // Build CSC of permuted matrix A = P * (I - rho * W) * P^T.
         let mut col_counts = vec![0usize; n];
@@ -450,9 +458,15 @@ impl SparseLuFactor {
                 context: "SparseLuFactor::solve".to_string(),
             });
         }
+        let mut x = vec![0.; self.n];
+        self.solve_into(b, &mut x, &mut vec![0.; self.n], &mut vec![0.; self.n]);
+        Ok(x)
+    }
+
+    pub(crate) fn solve_into(&self, b: &[f64], x: &mut [f64], y: &mut [f64], z: &mut [f64]) {
         let n = self.n;
         // Permute b into RCM coordinates: y[new_r] = b[perm[new_r]].
-        let mut y = vec![0.0_f64; n];
+
         for (new_r, yi) in y.iter_mut().enumerate() {
             *yi = b[self.ordering.perm[new_r]];
         }
@@ -466,7 +480,7 @@ impl SparseLuFactor {
             }
         }
         // Reorder y into pivot-step order z[k] = y[row_perm[k]].
-        let mut z = vec![0.0_f64; n];
+
         for k in 0..n {
             z[k] = y[self.row_perm[k]];
         }
@@ -481,21 +495,29 @@ impl SparseLuFactor {
             }
         }
         // Unpermute back from RCM coordinates.
-        let mut x = vec![0.0_f64; n];
+
         for (new_c, &zc) in z.iter().enumerate() {
             x[self.ordering.perm[new_c]] = zc;
         }
-        Ok(x)
     }
 
     /// Computes exact `tr(W (I - rho W)^{-1})` and `tr((W (I - rho W)^{-1})^2)` for OIM SEs
     /// by solving column-by-column in parallel via `std::thread::scope`.
     pub fn trace_g_and_g2(&self, w: &SparseW) -> Result<(f64, f64)> {
         let n = self.n;
-        let n_threads = std::thread::available_parallelism()
-            .map(|p| p.get())
-            .unwrap_or(1)
-            .min(n.max(1));
+        if w.n != n {
+            return Err(SpxtError::InvalidInput(
+                "trace matrix and factor sizes differ".into(),
+            ));
+        }
+        let n_threads = if n < 128 {
+            1
+        } else {
+            std::thread::available_parallelism()
+                .map(|p| p.get())
+                .unwrap_or(1)
+                .min(n)
+        };
         let chunk = n.div_ceil(n_threads).max(1);
         let mut partials = vec![(0.0_f64, 0.0_f64); n_threads];
 
@@ -508,24 +530,21 @@ impl SparseLuFactor {
                     continue;
                 }
                 handles.push(s.spawn(move || -> Result<()> {
-                    let mut e_j = vec![0.0_f64; n];
-                    let mut local_tr1 = 0.0_f64;
-                    let mut local_tr2 = 0.0_f64;
+                    let mut e_j = vec![0.; n];
+                    let mut rhs = vec![0.; n];
+                    let mut col = vec![0.; n];
+                    let mut y = vec![0.; n];
+                    let mut z = vec![0.; n];
+                    let (mut local_tr1, mut local_tr2) = (0., 0.);
                     for j in start..end {
-                        // Solve (I - rho W) v = W(:, j) = W e_j
-                        e_j[j] = 1.0;
-                        let we_j = w.mul_vec(&e_j)?;
-                        e_j[j] = 0.0;
-                        let g_col = self.solve(&we_j)?;
-                        local_tr1 += g_col[j];
-                        // Compute row j of G = W (I - rho W)^{-1}? Notice (G^2)_{jj} = row_j(G) . col_j(G).
-                        // Instead of solving transpose, wait: tr(G^2) = sum_{i,j} G_{ij} G_{ji}!
-                        // If we only have columns of G for j in chunk, we can compute G(:, j) and wait:
-                        // for small/medium N we can accumulate or compute via w_t; for chunked exactness,
-                        // return G_{*, j} only if needed? Wait: for tr(G^2) = sum_{i} e_i^T G^2 e_i = sum_j (G (G e_j))_j!
-                        let wg_col = w.mul_vec(&g_col)?;
-                        let g2_col = self.solve(&wg_col)?;
-                        local_tr2 += g2_col[j];
+                        e_j[j] = 1.;
+                        w.mul_vec_into(&e_j, &mut rhs)?;
+                        e_j[j] = 0.;
+                        self.solve_into(&rhs, &mut col, &mut y, &mut z);
+                        local_tr1 += col[j];
+                        w.mul_vec_into(&col, &mut rhs)?;
+                        self.solve_into(&rhs, &mut col, &mut y, &mut z);
+                        local_tr2 += col[j];
                     }
                     *slot = (local_tr1, local_tr2);
                     Ok(())
@@ -796,8 +815,8 @@ impl PaceBarryLogDet {
         }
         let mut sum = 0.0_f64;
         let mut rho_pow = rho;
-        for k in 1..=self.order {
-            sum -= (rho_pow / (k as f64)) * self.traces[k];
+        for (k, &trace) in self.traces.iter().enumerate().take(self.order + 1).skip(1) {
+            sum -= (rho_pow / (k as f64)) * trace;
             rho_pow *= rho;
         }
         Ok(sum)

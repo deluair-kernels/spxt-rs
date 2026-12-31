@@ -59,7 +59,9 @@ impl JsonValue {
     /// Interprets value as `i64` if exact integer.
     pub fn as_i64(&self) -> Option<i64> {
         match self {
-            Self::Number(x) if x.is_finite() && x.fract() == 0.0 => Some(*x as i64),
+            Self::Number(x) if x.abs() <= 9_007_199_254_740_991.0 && x.fract() == 0.0 => {
+                Some(*x as i64)
+            }
             _ => None,
         }
     }
@@ -67,7 +69,11 @@ impl JsonValue {
     /// Interprets value as `usize` if non-negative exact integer.
     pub fn as_usize(&self) -> Option<usize> {
         match self {
-            Self::Number(x) if x.is_finite() && x.fract() == 0.0 && *x >= 0.0 => Some(*x as usize),
+            Self::Number(x)
+                if x.abs() <= 9_007_199_254_740_991.0 && x.fract() == 0.0 && *x >= 0.0 =>
+            {
+                Some(*x as usize)
+            }
             _ => None,
         }
     }
@@ -296,6 +302,16 @@ impl<'a> Parser<'a> {
                     }
                 }
             } else {
+                if b < 0x20 {
+                    return Err(SpxtError::ParseError(
+                        "unescaped control character in JSON string".into(),
+                    ));
+                }
+                if b.is_ascii() {
+                    out.push(b as char);
+                    self.pos += 1;
+                    continue;
+                }
                 let rest = std::str::from_utf8(&self.bytes[self.pos..])
                     .map_err(|e| SpxtError::ParseError(e.to_string()))?;
                 let ch = rest
@@ -387,7 +403,9 @@ impl<'a> Parser<'a> {
             }
             self.pos += 1;
             let val = self.parse_value()?;
-            map.insert(key, val);
+            if map.insert(key, val).is_some() {
+                return Err(SpxtError::ParseError("duplicate JSON key".into()));
+            }
             self.skip_ws();
             match self.peek() {
                 Some(b',') => {
@@ -484,7 +502,18 @@ impl CsvTable {
         let header_line = lines
             .next()
             .ok_or_else(|| SpxtError::ParseError("empty CSV input".to_string()))?;
-        let headers = split_csv_line(header_line)?;
+        let headers = split_csv_line(header_line.trim_start_matches('\u{feff}'))?;
+        if headers.iter().any(String::is_empty)
+            || headers
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != headers.len()
+        {
+            return Err(SpxtError::ParseError(
+                "empty or duplicate CSV column".into(),
+            ));
+        }
         if headers.is_empty() {
             return Err(SpxtError::ParseError("CSV header row is empty".to_string()));
         }

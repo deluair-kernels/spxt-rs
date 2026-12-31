@@ -1,23 +1,14 @@
 #!/usr/bin/env python3
-"""Parity and scale benchmark runner for spxt-rs.
-
-Compares the compiled release `spxt` binary against independent Python/SciPy reference
-implementations (`scipy.sparse`, `scipy.sparse.linalg.splu`, `scipy.optimize`):
-  1. Sparse-LU vs Chebyshev log-determinant (`<= 1e-10`)
-  2. Lee & Yu (2010) Individual FE SAR / SDM / SAC & Two-Way FE SAR QML (`<= 1e-9`)
-  3. Kelejian & Prucha (2010) GS2SLS SAC with multiple W1/W2 & endogenous regressor (`<= 1e-9`)
-  4. Dynamic space-time SDM Short-Run & Long-Run LeSage-Pace impact exactness (`<= 1e-9`)
-  5. Scale benchmark: Sparse N=3,000, T=10 (30,000 obs) SDM + LeSage-Pace impact (500 MC draws)
-"""
+"""Reference comparisons and real-panel same-host benchmarks."""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
-import re
-import resource
+import platform
 import statistics
 import subprocess
 import sys
@@ -27,12 +18,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
+import scipy
 from generate_data import (
     generate_parity_suite,
-    generate_scale_fixture,
     queen_grid_csr,
     rook_grid_csr,
 )
+from prepare import DATA, panel
 from scipy import sparse
 from scipy.optimize import brentq, minimize, minimize_scalar
 from scipy.sparse.linalg import splu
@@ -51,7 +43,7 @@ def scipy_logdet(w: sparse.csr_matrix, rho: float) -> float:
     n = w.shape[0]
     if rho == 0.0:
         return 0.0
-    a = (sparse.eye(n, format="csc", dtype=np.float64) - rho * w.tocsc())
+    a = sparse.eye(n, format="csc", dtype=np.float64) - rho * w.tocsc()
     lu = splu(a)
     return float(np.sum(np.log(np.abs(lu.U.diagonal()))))
 
@@ -110,6 +102,7 @@ def py_ref_qml_fe(
     n_obs_eff = n_star * t_s
 
     if model in ("sar", "sdm"):
+
         def neg_ll(rho: float) -> float:
             ld = scipy_logdet(w1, rho)
             if two_way:
@@ -120,12 +113,18 @@ def py_ref_qml_fe(
             s2 = float(np.dot(res, res) / n_obs_eff)
             return 0.5 * n_obs_eff * math.log(s2) - t_s * ld
 
-        opt = minimize_scalar(neg_ll, bounds=(-0.95, 0.99), method="bounded", options={"xatol": 1e-11})
+        opt = minimize_scalar(
+            neg_ll, bounds=(-0.95, 0.99), method="bounded", options={"xatol": 1e-11}
+        )
         r_init = float(opt.x)
+
         # Polish to exact concentrated score root d(ll)/d(rho) = 0
         def score_rho(rho: float) -> float:
             h = 5e-4
-            d_ld = (8.0 * (scipy_logdet(w1, rho + h) - scipy_logdet(w1, rho - h)) - (scipy_logdet(w1, rho + 2 * h) - scipy_logdet(w1, rho - 2 * h))) / (12.0 * h)
+            d_ld = (
+                8.0 * (scipy_logdet(w1, rho + h) - scipy_logdet(w1, rho - h))
+                - (scipy_logdet(w1, rho + 2 * h) - scipy_logdet(w1, rho - 2 * h))
+            ) / (12.0 * h)
             if two_way:
                 d_ld += 1.0 / (1.0 - rho)
             yt = y_vec - rho * wy_vec
@@ -134,13 +133,25 @@ def py_ref_qml_fe(
             sse = float(np.dot(res, res))
             return t_s * d_ld + n_obs_eff * float(np.dot(res, wy_vec)) / sse
 
-        rho_hat = float(brentq(score_rho, max(-0.95, r_init - 1e-3), min(0.98, r_init + 1e-3), xtol=1e-13))
+        rho_hat = float(
+            brentq(
+                score_rho,
+                max(-0.95, r_init - 1e-3),
+                min(0.98, r_init + 1e-3),
+                xtol=1e-13,
+            )
+        )
         yt = y_vec - rho_hat * wy_vec
         delta, *_ = np.linalg.lstsq(z_mat, yt, rcond=None)
         res = yt - z_mat @ delta
         s2 = float(np.dot(res, res) / n_obs_eff)
-        ld_final = scipy_logdet(w1, rho_hat) - (math.log(1.0 - rho_hat) if two_way else 0.0)
-        ll_final = -0.5 * n_obs_eff * (math.log(2.0 * math.pi) + 1.0 + math.log(s2)) + t_s * ld_final
+        ld_final = scipy_logdet(w1, rho_hat) - (
+            math.log(1.0 - rho_hat) if two_way else 0.0
+        )
+        ll_final = (
+            -0.5 * n_obs_eff * (math.log(2.0 * math.pi) + 1.0 + math.log(s2))
+            + t_s * ld_final
+        )
 
         out = {
             "rho": rho_hat,
@@ -184,7 +195,10 @@ def py_ref_qml_fe(
         delta, *_ = np.linalg.lstsq(zt, yt, rcond=None)
         res = yt - zt @ delta
         s2 = float(np.dot(res, res) / n_obs_eff)
-        return -(-0.5 * n_obs_eff * (math.log(2.0 * math.pi) + 1.0 + math.log(s2)) + t_s * (ld1 + ld2))
+        return -(
+            -0.5 * n_obs_eff * (math.log(2.0 * math.pi) + 1.0 + math.log(s2))
+            + t_s * (ld1 + ld2)
+        )
 
     opt = minimize(
         neg_ll_sac,
@@ -194,9 +208,13 @@ def py_ref_qml_fe(
     )
     rho_hat, lam_hat = float(opt.x[0]), float(opt.x[1])
     for _ in range(4):
+
         def s_rho(r: float, lam_f: float = lam_hat) -> float:
             h = 5e-4
-            d_ld = (8.0 * (scipy_logdet(w1, r + h) - scipy_logdet(w1, r - h)) - (scipy_logdet(w1, r + 2 * h) - scipy_logdet(w1, r - 2 * h))) / (12.0 * h)
+            d_ld = (
+                8.0 * (scipy_logdet(w1, r + h) - scipy_logdet(w1, r - h))
+                - (scipy_logdet(w1, r + 2 * h) - scipy_logdet(w1, r - 2 * h))
+            ) / (12.0 * h)
             yt = (y_vec - r * wy_vec) - lam_f * (w2y_vec - r * w2w1y_vec)
             zt = z_mat - lam_f * w2z_mat
             d_l, *_ = np.linalg.lstsq(zt, yt, rcond=None)
@@ -209,7 +227,10 @@ def py_ref_qml_fe(
 
         def s_lam(l: float, rho_f: float = rho_hat) -> float:
             h = 5e-4
-            d_ld = (8.0 * (scipy_logdet(w2, l + h) - scipy_logdet(w2, l - h)) - (scipy_logdet(w2, l + 2 * h) - scipy_logdet(w2, l - 2 * h))) / (12.0 * h)
+            d_ld = (
+                8.0 * (scipy_logdet(w2, l + h) - scipy_logdet(w2, l - h))
+                - (scipy_logdet(w2, l + 2 * h) - scipy_logdet(w2, l - 2 * h))
+            ) / (12.0 * h)
             yt = (y_vec - rho_f * wy_vec) - l * (w2y_vec - rho_f * w2w1y_vec)
             zt = z_mat - l * w2z_mat
             d_l, *_ = np.linalg.lstsq(zt, yt, rcond=None)
@@ -225,7 +246,9 @@ def py_ref_qml_fe(
     delta, *_ = np.linalg.lstsq(zt, yt, rcond=None)
     res = yt - zt @ delta
     s2 = float(np.dot(res, res) / n_obs_eff)
-    ll_sac = -0.5 * n_obs_eff * (math.log(2.0 * math.pi) + 1.0 + math.log(s2)) + t_s * (scipy_logdet(w1, rho_hat) + scipy_logdet(w2, lam_hat))
+    ll_sac = -0.5 * n_obs_eff * (math.log(2.0 * math.pi) + 1.0 + math.log(s2)) + t_s * (
+        scipy_logdet(w1, rho_hat) + scipy_logdet(w2, lam_hat)
+    )
     return {
         "rho": rho_hat,
         "lambda": lam_hat,
@@ -257,22 +280,26 @@ def py_ref_gs2sls_sac(p: dict) -> dict:
 
     n_obs = t * n
     ones = np.ones((n_obs, 1), dtype=np.float64)
-    z = np.hstack([
-        x.reshape(n_obs, k),
-        endog.reshape(n_obs, 1),
-        ones,
-        wy.reshape(n_obs, 1),
-    ])
-    h = np.hstack([
-        x.reshape(n_obs, k),
-        wx1.reshape(n_obs, k),
-        wx2.reshape(n_obs, k),
-        w2x.reshape(n_obs, k),
-        ext.reshape(n_obs, 2),
-        wz1.reshape(n_obs, 2),
-        wz2.reshape(n_obs, 2),
-        ones,
-    ])
+    z = np.hstack(
+        [
+            x.reshape(n_obs, k),
+            endog.reshape(n_obs, 1),
+            ones,
+            wy.reshape(n_obs, 1),
+        ]
+    )
+    h = np.hstack(
+        [
+            x.reshape(n_obs, k),
+            wx1.reshape(n_obs, k),
+            wx2.reshape(n_obs, k),
+            w2x.reshape(n_obs, k),
+            ext.reshape(n_obs, 2),
+            wz1.reshape(n_obs, 2),
+            wz2.reshape(n_obs, 2),
+            ones,
+        ]
+    )
     y_vec = y.reshape(-1)
     hth_inv = np.linalg.inv(h.T @ h)
     gamma = hth_inv @ (h.T @ z)
@@ -302,7 +329,16 @@ def py_ref_gs2sls_sac(p: dict) -> dict:
         m = g_vec - g_mat @ np.array([lam, lam * lam])
         return float(m @ m)
 
-    lam1 = float(minimize_scalar(obj1, bounds=(-0.95, 0.95), method="bounded", options={"xatol": 1e-11}).x)
+    lam1 = float(
+        minimize_scalar(
+            obj1, bounds=(-0.95, 0.95), method="bounded", options={"xatol": 1e-11}
+        ).x
+    )
+
+    def gradient1(l):
+        return (g_mat @ [1, 2 * l]) @ np.eye(2) @ (g_vec - g_mat @ [l, l * l])
+
+    lam1 = brentq(gradient1, lam1 - 1e-5, lam1 + 1e-5, xtol=1e-15)
     eps_hat = (u_hat - lam1 * wu).reshape(t, n)
 
     a1_mat = (w2.T @ w2).toarray()
@@ -310,7 +346,9 @@ def py_ref_gs2sls_sac(p: dict) -> dict:
     a2_mat = 0.5 * (w2 + w2.T).toarray()
     np.fill_diagonal(a2_mat, 0.0)
 
-    w2z = np.stack([w2 @ z.reshape(t, n, -1)[s] for s in range(t)], axis=0).reshape(n_obs, -1)
+    w2z = np.stack([w2 @ z.reshape(t, n, -1)[s] for s in range(t)], axis=0).reshape(
+        n_obs, -1
+    )
     z_s1 = z - lam1 * w2z
     p_h_z = h @ gamma
     z_ph_z_inv = np.linalg.inv(z.T @ p_h_z)
@@ -342,7 +380,16 @@ def py_ref_gs2sls_sac(p: dict) -> dict:
         m = g_vec - g_mat @ np.array([lam, lam * lam])
         return float(m @ psi_inv @ m)
 
-    lam2 = float(minimize_scalar(obj2, bounds=(-0.95, 0.95), method="bounded", options={"xatol": 1e-11}).x)
+    lam2 = float(
+        minimize_scalar(
+            obj2, bounds=(-0.95, 0.95), method="bounded", options={"xatol": 1e-11}
+        ).x
+    )
+
+    def gradient2(l):
+        return (g_mat @ [1, 2 * l]) @ psi_inv @ (g_vec - g_mat @ [l, l * l])
+
+    lam2 = brentq(gradient2, lam2 - 1e-5, lam2 + 1e-5, xtol=1e-15)
     w2y = np.stack([w2 @ y[s] for s in range(t)], axis=0).reshape(-1)
     y_star = y_vec - lam2 * w2y
     z_star = z - lam2 * w2z
@@ -368,120 +415,6 @@ def python_reference_suite(payload: dict) -> dict:
     }
 
 
-def py_scale_sdm_and_impact(scale_payload: dict) -> dict:
-    """Independent Python/SciPy reference for N=3,000, T=10 SDM QML + LeSage-Pace impacts."""
-    n = int(scale_payload["n_units"])
-    t = int(scale_payload["n_periods"])
-    k = int(scale_payload["k_vars"])
-    gr = int(scale_payload["w1"]["grid_rows"])
-    gc = int(scale_payload["w1"]["grid_cols"])
-    w1 = rook_grid_csr(gr, gc, True)
-    y = np.asarray(scale_payload["y_period_major"], dtype=np.float64).reshape(t, n)
-    x = np.asarray(scale_payload["x_period_major"], dtype=np.float64).reshape(t, n, k)
-    y_h = helmert_transform(y, t, n)
-    x_h = helmert_transform(x, t, n)
-    t_s = t - 1
-    wx_h = np.stack([w1 @ x_h[s] for s in range(t_s)], axis=0)
-    z_mat = np.concatenate([x_h, wx_h], axis=2).reshape(-1, 2 * k)
-    wy_vec = np.stack([w1 @ y_h[s] for s in range(t_s)], axis=0).reshape(-1)
-    y_vec = y_h.reshape(-1)
-    n_obs = n * t_s
-
-    def neg_ll(rho: float) -> float:
-        ld = scipy_logdet(w1, rho)
-        yt = y_vec - rho * wy_vec
-        delta, *_ = np.linalg.lstsq(z_mat, yt, rcond=None)
-        res = yt - z_mat @ delta
-        s2 = float(np.dot(res, res) / n_obs)
-        return -(-0.5 * n_obs * (math.log(2.0 * math.pi) + 1.0 + math.log(s2)) + t_s * ld)
-
-    opt = minimize_scalar(neg_ll, bounds=(-0.95, 0.99), method="bounded", options={"xatol": 1e-8})
-    rho_hat = float(opt.x)
-    yt = y_vec - rho_hat * wy_vec
-    delta, *_ = np.linalg.lstsq(z_mat, yt, rcond=None)
-    res = yt - z_mat @ delta
-    s2 = float(np.dot(res, res) / n_obs)
-
-    # OIM covariance matrix for (delta, rho, sigma2)
-    h_fd = 1e-4
-    tr_g1 = -(scipy_logdet(w1, rho_hat + 1e-5) - scipy_logdet(w1, rho_hat - 1e-5)) / 2e-5
-    tr_g1_sq = -(scipy_logdet(w1, rho_hat + h_fd) - 2.0 * scipy_logdet(w1, rho_hat) + scipy_logdet(w1, rho_hat - h_fd)) / (h_fd * h_fd)
-    p_lin = z_mat.shape[1]
-    info = np.zeros((p_lin + 2, p_lin + 2), dtype=np.float64)
-    inv_s2 = 1.0 / s2
-    info[:p_lin, :p_lin] = (z_mat.T @ z_mat) * inv_s2
-    z_wy = (z_mat.T @ wy_vec) * inv_s2
-    info[:p_lin, p_lin] = z_wy
-    info[p_lin, :p_lin] = z_wy
-    info[p_lin, p_lin] = t_s * tr_g1_sq + float(np.dot(wy_vec, wy_vec)) * inv_s2
-    info[p_lin, p_lin + 1] = t_s * tr_g1 * inv_s2
-    info[p_lin + 1, p_lin] = t_s * tr_g1 * inv_s2
-    info[p_lin + 1, p_lin + 1] = 0.5 * n_obs * inv_s2 * inv_s2
-    vcov = np.linalg.inv(info)[: p_lin + 1, : p_lin + 1]
-
-    # Impact trace via 40-term Neumann MC (64 Rademacher probes) + 500 Krinsky-Robb draws
-    rng = np.random.default_rng(42)
-    z_probes = rng.choice([-1.0, 1.0], size=(n, 64))
-    tr_norm = [1.0, 0.0]
-    w2_tr = float(w1.multiply(w1.T).sum()) / n
-    tr_norm.append(w2_tr)
-    cur = w1 @ (w1 @ z_probes)
-    for _ in range(3, 42):
-        cur = w1 @ cur
-        tr_norm.append(float(np.mean(np.sum(z_probes * cur, axis=0))) / n)
-    tr_arr = np.asarray(tr_norm, dtype=np.float64)
-    a0 = float(sum((rho_hat**m) * tr_arr[m] for m in range(41)))
-    a1 = float(sum((rho_hat**m) * tr_arr[m + 1] for m in range(41)))
-    b0 = 1.0 / (1.0 - rho_hat)
-    b1 = 1.0 / (1.0 - rho_hat)
-    di0 = delta[0] * a0 + delta[k] * a1
-    ti0 = delta[0] * b0 + delta[k] * b1
-
-    mean_p = np.concatenate([delta, [rho_hat]])
-    draws = rng.multivariate_normal(mean_p, vcov, size=500)
-    r_d = draws[:, p_lin]
-    valid = (r_d > -0.99) & (r_d < 0.99)
-    r_d = r_d[valid]
-    powers = np.vander(r_d, N=41, increasing=True)
-    a0_d = powers @ tr_arr[:41]
-    a1_d = powers @ tr_arr[1:42]
-    di_sd = float(np.std(draws[valid, 0] * a0_d + draws[valid, k] * a1_d, ddof=1))
-    return {"rho": rho_hat, "beta0": float(delta[0]), "direct0": float(di0), "total0": float(ti0), "di_se": di_sd}
-
-
-def _measure_cmd(cmd: list[str], runs: int = 3) -> tuple[float, float, bytes]:
-    use_time_l = sys.platform == "darwin" and Path("/usr/bin/time").exists()
-    subprocess.run(cmd, capture_output=True, check=True)
-    times_ms: list[float] = []
-    rss_mibs: list[float] = []
-    last_stdout = b""
-    for _ in range(runs):
-        full_cmd = ["/usr/bin/time", "-l", *cmd] if use_time_l else cmd
-        t0 = time.perf_counter()
-        proc = subprocess.run(full_cmd, capture_output=True, check=True)
-        dt_ms = (time.perf_counter() - t0) * 1000.0
-        times_ms.append(dt_ms)
-        last_stdout = proc.stdout
-        if use_time_l:
-            m = re.search(rb"(\d+)\s+maximum resident set size", proc.stderr)
-            if m:
-                rss_mibs.append(int(m.group(1)) / (1024.0 * 1024.0))
-    return statistics.median(times_ms), (statistics.median(rss_mibs) if rss_mibs else 0.0), last_stdout
-
-
-def _measure_python_scale(scale_payload: dict, runs: int = 3) -> tuple[float, float, dict]:
-    _ = py_scale_sdm_and_impact(scale_payload)
-    times_ms: list[float] = []
-    out: dict = {}
-    for _ in range(runs):
-        t0 = time.perf_counter()
-        out = py_scale_sdm_and_impact(scale_payload)
-        times_ms.append((time.perf_counter() - t0) * 1000.0)
-    rss_raw = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    rss_mib = rss_raw / (1024.0 * 1024.0) if sys.platform == "darwin" else rss_raw / 1024.0
-    return statistics.median(times_ms), rss_mib, out
-
-
 def compute_parity(rust_out: dict, py_out: dict) -> tuple[float, float, dict]:
     pairs: list[tuple[str, float, float]] = []
 
@@ -499,29 +432,69 @@ def compute_parity(rust_out: dict, py_out: dict) -> tuple[float, float, dict]:
         p_m = py_out[key]
         pairs.append((f"{key}.rho", float(r_m["rho"]["estimate"]), float(p_m["rho"])))
         if "lambda" in p_m:
-            pairs.append((f"{key}.lambda", float(r_m["lambda"]["estimate"]), float(p_m["lambda"])))
+            pairs.append(
+                (
+                    f"{key}.lambda",
+                    float(r_m["lambda"]["estimate"]),
+                    float(p_m["lambda"]),
+                )
+            )
         for idx, b in enumerate(p_m["beta"]):
             pairs.append((f"{key}.beta[{idx}]", float(r_m["beta"][idx]), float(b)))
         if p_m.get("theta_wx"):
             for idx, th in enumerate(p_m["theta_wx"]):
-                pairs.append((f"{key}.theta[{idx}]", float(r_m["theta_wx"][idx]), float(th)))
+                pairs.append(
+                    (f"{key}.theta[{idx}]", float(r_m["theta_wx"][idx]), float(th))
+                )
         pairs.append((f"{key}.sigma2", float(r_m["sigma2"]), float(p_m["sigma2"])))
-        pairs.append((f"{key}.loglik", float(r_m["log_likelihood"]), float(p_m["log_likelihood"])))
+        pairs.append(
+            (
+                f"{key}.loglik",
+                float(r_m["log_likelihood"]),
+                float(p_m["log_likelihood"]),
+            )
+        )
         if "impacts" in p_m:
             for idx, imp in enumerate(p_m["impacts"]):
                 r_imp = r_m["impact"]["short_run"][idx]
-                pairs.append((f"{key}.impact[{idx}].direct", float(r_imp["direct"]["estimate"]), float(imp["direct"])))
-                pairs.append((f"{key}.impact[{idx}].indirect", float(r_imp["indirect"]["estimate"]), float(imp["indirect"])))
-                pairs.append((f"{key}.impact[{idx}].total", float(r_imp["total"]["estimate"]), float(imp["total"])))
+                pairs.append(
+                    (
+                        f"{key}.impact[{idx}].direct",
+                        float(r_imp["direct"]["estimate"]),
+                        float(imp["direct"]),
+                    )
+                )
+                pairs.append(
+                    (
+                        f"{key}.impact[{idx}].indirect",
+                        float(r_imp["indirect"]["estimate"]),
+                        float(imp["indirect"]),
+                    )
+                )
+                pairs.append(
+                    (
+                        f"{key}.impact[{idx}].total",
+                        float(r_imp["total"]["estimate"]),
+                        float(imp["total"]),
+                    )
+                )
 
     # 3. Kelejian-Prucha GS2SLS SAC against SciPy/NumPy
     r_gs = rust_out["gs2sls_sac"]
     p_gs = py_out["gs2sls_sac"]
     pairs.append(("gs2sls.rho", float(r_gs["rho"]["estimate"]), float(p_gs["rho"])))
-    pairs.append(("gs2sls.lambda", float(r_gs["lambda"]["estimate"]), float(p_gs["lambda"])))
+    pairs.append(
+        ("gs2sls.lambda", float(r_gs["lambda"]["estimate"]), float(p_gs["lambda"]))
+    )
     for idx, b in enumerate(p_gs["beta"]):
         pairs.append((f"gs2sls.beta[{idx}]", float(r_gs["beta"][idx]), float(b)))
-    pairs.append(("gs2sls.endog[0]", float(r_gs["endog_betas"][0]), float(p_gs["endog_betas"][0])))
+    pairs.append(
+        (
+            "gs2sls.endog[0]",
+            float(r_gs["endog_betas"][0]),
+            float(p_gs["endog_betas"][0]),
+        )
+    )
 
     # 4. Dynamic space-time SDM Short-Run & Long-Run LeSage-Pace exact analytical total impact check
     r_dyn = rust_out["dyn_sdm"]
@@ -542,6 +515,7 @@ def compute_parity(rust_out: dict, py_out: dict) -> tuple[float, float, dict]:
     max_rel = 0.0
     worst = ""
     for name, a, b in pairs:
+        assert math.isfinite(a) and math.isfinite(b), name
         ad = abs(a - b)
         rd = ad / max(abs(b), 1e-12)
         if ad > max_abs:
@@ -553,108 +527,477 @@ def compute_parity(rust_out: dict, py_out: dict) -> tuple[float, float, dict]:
         "worst_metric": worst,
         "logdet_chebyshev_abs_diff": logdet_cheb_diff,
         "checks_count": len(pairs),
+        "absolute_errors": {key: abs(x - y) for key, x, y in pairs},
     }
     return max_abs, max_rel, details
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Parity and scale benchmark runner for spxt-rs")
-    parser.add_argument("--out", type=Path, default=RESULTS_PATH, help="Output receipt JSON path")
-    parser.add_argument(
-        "--check",
-        action="store_true",
-        help="Run parity & scale verification without overwriting tracked results.json",
+def regression():
+    payload = generate_parity_suite()
+    out = json.loads(
+        subprocess.check_output([RUST_BIN, "suite"], input=json.dumps(payload).encode())
     )
-    args = parser.parse_args()
+    maximum, relative, details = compute_parity(out, python_reference_suite(payload))
+    return dict(max_abs_diff=maximum, max_rel_diff=relative, **details)
 
-    if not RUST_BIN.exists():
-        raise FileNotFoundError(f"Release binary not found at {RUST_BIN}; run `cargo build --release` first.")
 
-    parity_payload = generate_parity_suite()
-    scale_payload = generate_scale_fixture(grid_rows=50, grid_cols=60, n_periods=10)
+HERE = Path(__file__).resolve().parent
+EXAMPLE = RUST_BIN.parent / "examples" / "bench_chain"
+STATA = os.environ.get(
+    "STATA", "/Applications/StataNow/StataSE.app/Contents/MacOS/stata-se"
+)
+R = os.environ.get("RSCRIPT", "Rscript")
+ENGINES = ("Rust", "clang", "Python", "R", "Stata Mata", "Stata spxtregress")
+THREADS = {
+    name: "1"
+    for name in (
+        "OPENBLAS_NUM_THREADS",
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "VECLIB_MAXIMUM_THREADS",
+    )
+}
+RUNS = 7
+NATIVE_RUNS = 31
 
-    with tempfile.TemporaryDirectory() as td:
-        tmp_dir = Path(td)
-        p_path = tmp_dir / "parity.json"
-        s_path = tmp_dir / "scale.json"
-        p_path.write_text(json.dumps(parity_payload), encoding="utf-8")
-        s_path.write_text(json.dumps(scale_payload), encoding="utf-8")
 
-        # 1. Parity suite
-        rust_suite_proc = subprocess.run(
-            [str(RUST_BIN), "suite", "--input", str(p_path)],
-            capture_output=True,
-            check=True,
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def version(*args):
+    return subprocess.check_output(
+        args, text=True, stderr=subprocess.STDOUT
+    ).splitlines()[0]
+
+
+def prepare_binaries(folder):
+    subprocess.run(
+        ["cargo", "build", "--release", "--example", "bench_chain"],
+        cwd=REPO_ROOT,
+        env={**os.environ, "RUSTFLAGS": "-C target-cpu=native"},
+        check=True,
+    )
+    subprocess.run(
+        ["clang", "-O3", "-mcpu=native", HERE / "chain.c", "-o", folder / "chain"],
+        check=True,
+    )
+
+
+def sample(folder, name, rows):
+    commands = {
+        "Rust": [EXAMPLE],
+        "clang": [folder / "chain"],
+        "Python": [sys.executable, HERE / "chain.py"],
+        "R": [R, HERE / "chain.R"],
+        "Stata Mata": [STATA, "-b", "do", HERE / "score.do"],
+        "Stata spxtregress": [STATA, "-b", "do", HERE / "bench_stata.do"],
+    }
+    output = {"Stata spxtregress": "stata.txt", "Stata Mata": "score.txt"}.get(name)
+    if output:
+        (folder / output).unlink(missing_ok=True)
+    env = os.environ if output else {**os.environ, **THREADS}
+    start = time.perf_counter()
+    proc = subprocess.run(
+        commands[name],
+        cwd=folder,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+        timeout=600,
+    )
+    wall = (time.perf_counter() - start) * 1000
+    line = (folder / output).read_text() if output else proc.stdout
+    return observation(wall, line.split(), rows)
+
+
+def observation(wall, values, rows):
+    ms, beta, rho, n = map(float, values[:4])
+    assert n == rows and 0 < ms <= wall and math.isfinite(beta) and abs(rho) < 1
+    return {"compute_ms": ms, "wall_ms": wall, "beta": beta, "rho": rho}
+
+
+def summarize(samples, ref):
+    assert len(samples) >= 7
+    med = {
+        k: statistics.median(s[k] for s in samples)
+        for k in ("compute_ms", "wall_ms", "beta", "rho")
+    }
+    diffs = {k: max(abs(s[k] - ref[k]) for s in samples) for k in ("beta", "rho")}
+    return dict(
+        **med, max_abs_diff=max(diffs.values()), absolute_errors=diffs, samples=samples
+    )
+
+
+def empirical(folder, workload):
+    n, t = workload["n"], workload["t"]
+    result = json.loads(
+        subprocess.check_output(
+            [
+                RUST_BIN,
+                "qml",
+                "--csv",
+                "panel.csv",
+                "--w",
+                "weights.json",
+                "--x",
+                "x",
+                "--impact",
+            ],
+            cwd=folder,
         )
-        rust_suite_out = json.loads(rust_suite_proc.stdout.decode("utf-8"))
-        py_suite_out = python_reference_suite(parity_payload)
-
-        # 2. Scale benchmark (N=3,000, T=10, K=3 SDM + LeSage-Pace impact)
-        rust_ms, rust_rss, rust_scale_stdout = _measure_cmd(
-            [str(RUST_BIN), "scale", "--input", str(s_path)],
-            runs=3,
+    )
+    assert result["n_units"] == n and result["t_eff"] == t
+    fit = {
+        "beta": result["beta"][0],
+        "rho": result["rho"]["estimate"],
+        "sigma2": result["sigma2"],
+    }
+    impacts = result["impact"]["short_run"][0]
+    fit.update({k: impacts[k]["estimate"] for k in ("direct", "indirect", "total")})
+    fit["beta_se"] = result["linear_params"][0]["se"]
+    fit["rho_se"] = result["rho"]["se"]
+    fit["mc_draws"] = result["impact"]["valid_mc_draws"]
+    fit["mc_se"] = {k: impacts[k]["se"] for k in ("direct", "indirect", "total")}
+    assert fit["mc_draws"] == 500 and all(
+        math.isfinite(v) and v > 0 for v in fit["mc_se"].values()
+    )
+    # Dense independent reference for the reduced form and observed information.
+    d = np.loadtxt(folder / "panel.csv", skiprows=1, delimiter=",")
+    y, x = d[:, 2].reshape(n, t), d[:, 3].reshape(n, t)
+    y = y - y.mean(axis=1, keepdims=True)
+    x = x - x.mean(axis=1, keepdims=True)
+    w = (np.abs(np.subtract.outer(np.arange(n), np.arange(n))) == 1).astype(float)
+    w /= w.sum(axis=1, keepdims=True)
+    wy = w @ y
+    beta, rho = fit["beta"], fit["rho"]
+    mult = np.linalg.inv(np.eye(n) - rho * w)
+    g = mult @ w
+    resid = y - rho * wy - beta * x
+    s2 = np.sum(resid**2) / (n * (t - 1))
+    tr = np.trace(g)
+    info = (
+        np.array(
+            [
+                [np.sum(x * x), np.sum(x * wy), 0],
+                [
+                    np.sum(x * wy),
+                    np.sum(wy * wy) + (t - 1) * s2 * np.trace(g @ g),
+                    (t - 1) * tr,
+                ],
+                [0, (t - 1) * tr, n * (t - 1) / (2 * s2)],
+            ]
         )
-        rust_scale_out = json.loads(rust_scale_stdout.decode("utf-8"))
-        py_ms, py_rss, py_scale_out = _measure_python_scale(scale_payload, runs=3)
+        / s2
+    )
+    se = np.sqrt(np.diag(np.linalg.inv(info)))
+    direct = beta * np.trace(mult) / n
+    total = beta * mult.sum() / n
+    expected = {
+        "sigma2": s2,
+        "direct": direct,
+        "indirect": total - direct,
+        "total": total,
+        "beta_se": se[0],
+        "rho_se": se[1],
+    }
+    fit["dense_abs_errors"] = {k: float(abs(v - fit[k])) for k, v in expected.items()}
+    assert max(fit["dense_abs_errors"].values()) <= 1e-10, fit
+    return fit
 
-    max_abs, max_rel, details = compute_parity(rust_suite_out, py_suite_out)
-    scale_rho_diff = abs(float(rust_scale_out["rho"]["estimate"]) - float(py_scale_out["rho"]))
 
-    if not (math.isfinite(max_abs) and max_abs <= 1e-9):
-        raise AssertionError(f"Parity tolerance failed: max_abs_diff={max_abs:.3e} ({details})")
-    if details["logdet_chebyshev_abs_diff"] > 1e-10:
-        raise AssertionError(
-            f"Logdet Chebyshev vs Sparse-LU exceeded 1e-10: {details['logdet_chebyshev_abs_diff']:.3e}"
+def iv_parity(folder, workload):
+    # A short observed window permits independent dense cluster-block powers.
+    n, t = workload["n"], 60
+    raw = np.loadtxt(folder / "panel.csv", skiprows=1, delimiter=",")
+    a = raw[raw[:, 1] <= t]
+    y, x = (a[:, j].reshape(n, t).T for j in (2, 3))
+    w = np.diag(np.ones(n - 1), 1)
+    w += w.T.copy()
+    w /= w.sum(axis=1)[:, None]
+    wx = x @ w.T
+    h = np.column_stack([x.ravel(), wx.ravel(), (wx @ w.T).ravel(), np.ones(n * t)])
+    z = np.column_stack([x.ravel(), np.ones(n * t), (y @ w.T).ravel()])
+    zh = h @ np.linalg.lstsq(h, z, rcond=None)[0]
+    beta = np.linalg.lstsq(zh, y.ravel(), rcond=None)[0]
+    resid = y.ravel() - z @ beta
+    bread = np.linalg.inv(zh.T @ zh)
+    influence = zh @ bread
+    lever = (influence * zh).sum(axis=1)
+    scores = influence * resid[:, None]
+    df = n * t - 3
+    references = {"classical": bread * (resid @ resid) / df, "hc0": scores.T @ scores}
+    references["hc1"] = references["hc0"] * (n * t / df)
+    for exp in (1, 2):
+        references[f"hc{exp + 1}"] = scores.T @ (scores / (1 - lever[:, None]) ** exp)
+    clusters = scores.reshape(t, n, 3).sum(axis=0)
+    references["crv1"] = clusters.T @ clusters * (n / (n - 1)) * ((n * t - 1) / df)
+    for name, exponent in (("crv2", -0.5), ("crv3", -1.0)):
+        meat = np.zeros((3, 3))
+        for i in range(n):
+            g = zh[i::n]
+            vals, vectors = np.linalg.eigh(np.eye(t) - g @ bread @ g.T)
+            adj = (vectors * vals**exponent) @ (vectors.T @ resid[i::n])
+            v = influence[i::n].T @ adj
+            meat += np.outer(v, v)
+        references[name] = meat * ((n - 1) / n if name == "crv3" else 1)
+    by_time = scores.reshape(t, n, 3).sum(axis=1)
+    kernel = np.maximum(
+        0, 1 - np.abs(np.subtract.outer(np.arange(t), np.arange(t))) / 5
+    )
+    references["hac:4"] = by_time.T @ kernel @ by_time
+    payload = {
+        "n_units": n,
+        "n_periods": t,
+        "k_vars": 1,
+        "y_period_major": y.ravel().tolist(),
+        "x_period_major": x.ravel().tolist(),
+        "w": json.loads((folder / "weights.json").read_text()),
+        "model": "sar",
+        "effect": "pooled",
+    }
+    errors = {}
+    for kind in [*references, "wild:499"]:
+        result = json.loads(
+            subprocess.check_output(
+                [RUST_BIN, "spivregress", "--vcov", kind],
+                input=json.dumps(payload).encode(),
+            )
         )
+        coefs = result["linear_params"] + [result["rho"]]
+        observed = np.array([c["se"] for c in coefs])
+        assert np.all(np.isfinite(observed) & (observed > 0))
+        errors["coefficients"] = float(max(abs(beta - [c["estimate"] for c in coefs])))
+        if kind in references:
+            errors[kind] = float(
+                max(abs(observed - np.sqrt(np.diag(references[kind]))))
+            )
+        else:
+            wild = observed.tolist()
+    assert max(errors.values()) <= 1e-10, errors
+    return {"rows": n * t, "absolute_errors": errors, "wild_499_se": wild}
 
-    cpu_threads = os.cpu_count() or 1
-    receipt = {
-        "repo": "spxt-rs",
-        "crate": "spxt",
-        "domain": "econometrics",
-        "measured_at_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "primary_host": "m5",
-        "workload": "Scale N=3,000 x T=10 (30,000 obs) FE SDM QML + LeSage-Pace Impact (500 Krinsky-Robb draws) + 7-model parity suite",
-        "threads": {
-            "rust_default": cpu_threads,
-            "python_scipy": 1,
-        },
-        "engines": {
-            "rust_m5": {
-                "median_ms": round(rust_ms, 3),
-                "scale_ms_median": round(rust_ms, 3),
-                "peak_rss_mib": round(rust_rss, 3),
-            },
-            "python_m5": {
-                "median_ms": round(py_ms, 3),
-                "scale_ms_median": round(py_ms, 3),
-                "peak_rss_mib": round(py_rss, 3),
-            },
-        },
-        "speedups": {
-            "rust_vs_python": round(py_ms / rust_ms, 2),
-        },
-        "parity": {
-            "max_abs_diff": max_abs,
-            "max_rel_diff": max_rel,
-            "logdet_chebyshev_abs_diff": details["logdet_chebyshev_abs_diff"],
-            "scale_rho_abs_diff": scale_rho_diff,
-            "worst_metric": details["worst_metric"],
-            "checks_count": details["checks_count"],
+
+def host(folder):
+    banner = (folder / "bench_stata.log").read_text()
+    edition = next(
+        s.split("Edition")[0].split()[-1]
+        for s in banner.splitlines()
+        if "Standard Edition" in s
+    )
+    stata = next(
+        s[s.index("StataNow") :].strip() for s in banner.splitlines() if "StataNow" in s
+    )
+    return {
+        "cpu": version("sysctl", "-n", "machdep.cpu.brand_string"),
+        "cores": int(version("sysctl", "-n", "hw.physicalcpu")),
+        "memory_bytes": int(version("sysctl", "-n", "hw.memsize")),
+        "os": "macOS " + version("sw_vers", "-productVersion"),
+        "arch": platform.machine(),
+        "versions": {
+            "rustc": version("rustc", "-V"),
+            "clang": version("clang", "--version"),
+            "R": version(R, "--version"),
+            "data_table": version(
+                R, "-e", 'cat(as.character(packageVersion("data.table")))'
+            ),
+            "python": platform.python_version(),
+            "numpy": np.__version__,
+            "scipy": scipy.__version__,
+            "stata": stata + " " + edition.split("—")[0],
         },
     }
 
-    if args.check:
-        print(
-            f"CHECK PASS: scale_rust={rust_ms:.2f}ms (threads={cpu_threads}), "
-            f"scale_py={py_ms:.2f}ms (threads=1), max_abs={max_abs:.3e}, "
-            f"logdet_cheb={details['logdet_chebyshev_abs_diff']:.3e}"
-        )
-        return
 
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps(receipt, indent=2))
+def engine_results(samples):
+    ref = samples["Rust"][0]
+    engines = {k: summarize(v, ref) for k, v in samples.items()}
+    for e in engines.values():
+        for stage in ("compute", "wall"):
+            e[stage + "_ratio"] = e[stage + "_ms"] / engines["Rust"][stage + "_ms"]
+    return engines
+
+
+def receipt(folder, workload, samples):
+    return {
+        "measured_at_utc": datetime.now(UTC).isoformat(),
+        "host": host(folder),
+        "workload": dict(
+            **workload,
+            model="individual FE SAR, lagged daily change, adjacent maturities",
+            data_sha256=sha(DATA),
+            panel_sha256=sha(folder / "panel.csv"),
+        ),
+        "build": {
+            "rust": "release -C target-cpu=native",
+            "clang": "-O3 -mcpu=native",
+            "threads": "single-thread point estimators, native Stata SE defaults",
+        },
+        "engines": engine_results(samples),
+        "empirical": empirical(folder, workload),
+        "regression": regression(),
+        "iv": iv_parity(folder, workload),
+    }
+
+
+def tables(data):
+    fit = data["empirical"]
+    lines = ["| Quantity | Estimate | SE |", "|---|---:|---:|"]
+    for k, label in zip(
+        ("beta", "rho", "direct", "indirect", "total"),
+        ("Previous change (β)", "Neighbor change (ρ)", "Direct", "Indirect", "Total"),
+    ):
+        se = fit[k + "_se"] if k in ("beta", "rho") else fit["mc_se"][k]
+        lines.append(f"| {label} | {fit[k]:.10f} | {se:.10f} |")
+    for measurements in (data, data["full_history"]):
+        window = measurements["workload"]
+        lines += [
+            "",
+            f"**{window['rows']:,} rows, {window['start']} to {window['end']}**",
+        ]
+        lines += [
+            "",
+            "| Engine | Compute ms | Wall ms | Compute / Rust | Wall / Rust | Max abs. Δβ | Max abs. Δρ |",
+            "|---|---:|---:|---:|---:|---:|---:|",
+        ]
+        for name, e in measurements["engines"].items():
+            b, r = (e["absolute_errors"][k] for k in ("beta", "rho"))
+            lines.append(
+                f"| {name} | {e['compute_ms']:,.6f} | {e['wall_ms']:,.6f} | {e['compute_ratio']:,.2f}× | {e['wall_ratio']:,.2f}× | {b:.4e} | {r:.4e} |"
+            )
+    return "\n".join(lines)
+
+
+def validate_engines(data, folder, workload, names):
+    assert data["workload"]["data_sha256"] == sha(DATA)
+    assert data["workload"]["panel_sha256"] == sha(folder / "panel.csv")
+    assert all(data["workload"][k] == v for k, v in workload.items())
+    engines = data["engines"]
+    ref = engines["Rust"]
+    assert set(engines) == set(names)
+    for name in names:
+        e = engines[name]
+        assert len(e["samples"]) == (NATIVE_RUNS if name in ("Rust", "clang") else RUNS)
+        summary = summarize(e["samples"], ref["samples"][0])
+        assert all(e[k] == v for k, v in summary.items())
+        for s in e["samples"]:
+            assert 0 < s["compute_ms"] <= s["wall_ms"] and all(
+                math.isfinite(v) for v in s.values()
+            )
+        for stage in ("compute", "wall"):
+            assert e[stage + "_ratio"] == e[stage + "_ms"] / ref[stage + "_ms"]
+        limit = 1e-8 if name == "Stata spxtregress" else 1e-10
+        assert e["max_abs_diff"] <= limit, (name, e["absolute_errors"])
+
+
+def validate(data, folder, workload):
+    validate_engines(data, folder, workload, ENGINES)
+    ref = data["engines"]["Rust"]
+    assert all(abs(ref[k] - data["empirical"][k]) <= 1e-10 for k in ("rho", "beta"))
+    assert (
+        data["regression"]["max_abs_diff"]
+        == max(data["regression"]["absolute_errors"].values())
+        <= 1e-10
+    )
+    assert max(data["iv"]["absolute_errors"].values()) <= 1e-10
+    assert max(data["empirical"]["dense_abs_errors"].values()) <= 1e-10
+
+
+def check(folder, workload):
+    tracked = json.loads(RESULTS_PATH.read_text())
+    validate(tracked, folder, workload)
+    assert tables(tracked) in (REPO_ROOT / "README.md").read_text()
+    manifest = (DATA.parent / "MANIFEST.md").read_text()
+    assert sha(DATA) in manifest and sha(folder / "panel.csv") in manifest
+    ref = tracked["engines"]["Rust"]
+    for name in ("Rust", "clang", "Python"):
+        live = sample(folder, name, workload["rows"])
+        assert all(abs(live[k] - ref[k]) <= 1e-10 for k in ("rho", "beta")), live
+    live = empirical(folder, workload)
+    for k in (
+        "beta",
+        "rho",
+        "direct",
+        "indirect",
+        "total",
+        "sigma2",
+        "beta_se",
+        "rho_se",
+    ):
+        assert abs(live[k] - tracked["empirical"][k]) <= 1e-10, k
+    for k, se in live["mc_se"].items():
+        assert abs(se - tracked["empirical"]["mc_se"][k]) <= 1e-10, k
+    iv = iv_parity(folder, workload)
+    assert max(tracked["iv"]["absolute_errors"].values()) <= 1e-10
+    assert np.allclose(
+        iv["wild_499_se"], tracked["iv"]["wild_499_se"], rtol=0, atol=1e-10
+    )
+    full = panel(folder, full=True)
+    stress = tracked["full_history"]
+    validate_engines(stress, folder, full, ENGINES[:-1])
+    assert sha(folder / "panel.csv") in manifest
+    for name in ("Rust", "clang", "Python"):
+        fit = sample(folder, name, full["rows"])
+        assert all(
+            abs(fit[k] - stress["engines"]["Rust"][k]) <= 1e-10 for k in ("rho", "beta")
+        )
+    suite = regression()
+    assert suite["max_abs_diff"] <= 1e-10, suite
+    print(
+        f"{workload['rows']} real rows, {suite['checks_count']} regression comparisons, maximum regression error {suite['max_abs_diff']:.3e}"
+    )
+
+
+def measure(folder, workload, names):
+    samples = {name: [] for name in names}
+    for i in range(NATIVE_RUNS):
+        for name in ("Rust", "clang") if i % 2 == 0 else ("clang", "Rust"):
+            samples[name].append(sample(folder, name, workload["rows"]))
+    for i in range(RUNS):
+        for name in names[2:]:
+            entry = sample(folder, name, workload["rows"])
+            samples[name].append(entry)
+            print(i + 1, name, entry, flush=True)
+    return samples
+
+
+def full_history(folder, workload, samples):
+    return {
+        "workload": dict(
+            **workload, data_sha256=sha(DATA), panel_sha256=sha(folder / "panel.csv")
+        ),
+        "engines": engine_results(samples),
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Verify the receipt and rerun live Rust, clang and SciPy comparisons",
+    )
+    parser.add_argument("--out", type=Path, default=RESULTS_PATH)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        workload = panel(folder)
+        prepare_binaries(folder)
+        if args.check:
+            check(folder, workload)
+            return
+        samples = measure(folder, workload, ENGINES)
+        data = receipt(folder, workload, samples)
+        validate(data, folder, workload)
+        full = panel(folder, full=True)
+        data["full_history"] = full_history(
+            folder, full, measure(folder, full, ENGINES[:-1])
+        )
+        validate_engines(data["full_history"], folder, full, ENGINES[:-1])
+        data["measured_at_utc"] = datetime.now(UTC).isoformat()
+        args.out.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n")
+        print(tables(data))
 
 
 if __name__ == "__main__":
