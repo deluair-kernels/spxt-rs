@@ -1,0 +1,35 @@
+{
+  "repo": "spxt-rs",
+  "crate": "spxt",
+  "domain": "econometrics",
+  "measured_at_utc": "2026-12-31T01:52:12Z",
+  "primary_host": "m5",
+  "workload": "Scale N=3,000 x T=10 (30,000 obs) FE SDM QML + LeSage-Pace Impact (500 Krinsky-Robb draws) + 7-model parity suite",
+  "threads": {
+    "rust_default": 10,
+    "python_scipy": 1
+  },
+  "engines": {
+    "rust_m5": {
+      "median_ms": 358.522,
+      "scale_ms_median": 358.522,
+      "peak_rss_mib": 89.5
+    },
+    "python_m5": {
+      "median_ms": 551.231,
+      "scale_ms_median": 551.231,
+      "peak_rss_mib": 102.844
+    }
+  },
+  "speedups": {
+    "rust_vs_python": 1.54
+  },
+  "parity": {
+    "max_abs_diff": 2.538246834937752e-10,
+    "max_rel_diff": 5.903252614364566e-10,
+    "logdet_chebyshev_abs_diff": 3.197442310920451e-14,
+    "scale_rho_abs_diff": 4.3186176856835345e-11,
+    "worst_metric": "gs2sls.lambda",
+    "checks_count": 46
+  }
+}

@@ -1,0 +1,9 @@
+[package]
+name = "spxt-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Core sparse-matrix spatial panel econometrics engine (Lee-Yu QML, GS2SLS, LeSage-Pace impacts, sparse-LU/Chebyshev/Pace-Barry log-det) in Pure Rust (std only)"
+
+[dependencies]
